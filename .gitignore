@@ -1,0 +1,8 @@
+/target
+/pgfork-spec*.md
+/notes/
+/HACKATHON.md
+/SUBMISSION.md
+/submission.md
+*.log
+__pycache__/
