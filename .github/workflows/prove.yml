@@ -1,0 +1,186 @@
+name: Prove pgfork on Virtax
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      stress:
+        description: Check 1,000 randomized report moves and 20 daemon crashes
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  single-worker:
+    runs-on: ubuntu-26.04
+    timeout-minutes: ${{ inputs.stress && 240 || 45 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check hardware and make room on the disposable runner
+        run: |
+          uname -r
+          sudo python3 - <<'PY'
+          import fcntl, os
+          with open("/dev/kvm", "rb+", buffering=0) as kvm:
+              if fcntl.ioctl(kvm, 0xAE00) != 12:
+                  raise SystemExit("KVM API 12 required")
+              os.close(fcntl.ioctl(kvm, 0xAE01, 0))
+          PY
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends openssh-server postgresql-client
+          # Some cloud kernels ship Virtax's network drivers in a separate package.
+          extra="linux-modules-extra-$(uname -r)"
+          if apt-cache show "$extra" >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends "$extra"
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build the release from the lock file
+        run: |
+          cargo build --release --locked
+          sha256sum target/release/pgfork
+          echo "$PWD/target/release" >> "$GITHUB_PATH"
+          # The worker keeps 20 GiB free in addition to what these proofs write.
+          df -h /var/lib
+          test "$(df -B1 --output=avail /var/lib | tail -1)" -ge $((32 * 1024**3))
+
+      - name: Install Virtax 0.1.22 on this runner
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://storage.googleapis.com/virtax-releases/releases/0.1.22
+          curl -fsSL --retry 3 "$base/virtax-install-linux-x86_64" -o virtax-install
+          curl -fsSL --retry 3 "$base/vx-linux-x86_64.tar.gz" -o vx.tar.gz
+          sha256sum --check <<'SUMS'
+          b522dc227a994d3ce6b043f8f14e9a197583a67eb608d65f394543b3c75107c3  virtax-install
+          f1010c37c662b58f10f1ae00e3d026e8222ef6c8dff93525c416488fbd1cc272  vx.tar.gz
+          SUMS
+          chmod +x virtax-install
+          tar -xzf vx.tar.gz vx
+          sudo install vx /usr/local/bin/vx
+
+          # The installer reaches even its own machine over SSH. Only listen on loopback.
+          install -d -m 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/pgfork-local
+          ssh-keygen -q -t ed25519 -N '' -f host
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd -f /dev/null -p 2222 -h "$PWD/host" -o ListenAddress=127.0.0.1 \
+            -o PidFile="$PWD/sshd.pid" -o UsePAM=yes -o AuthenticationMethods=publickey \
+            -o AuthorizedKeysFile=.ssh/pgfork-local.pub
+          echo "[127.0.0.1]:2222 $(cat host.pub)" >> ~/.ssh/known_hosts
+          cat >> ~/.ssh/config <<EOF
+          Host pgfork-local
+            HostName 127.0.0.1
+            Port 2222
+            IdentityFile ~/.ssh/pgfork-local
+            IdentitiesOnly yes
+          EOF
+          ssh -o BatchMode=yes pgfork-local sudo -n true
+
+          # No public ports, external storage or additional machines.
+          read -r nic addr < <(ip -j -4 route get 1.1.1.1 | jq -r '.[0] | "\(.dev) \(.prefsrc)"')
+          cat > cluster.toml <<EOF
+          [release]
+          version = "0.1.22"
+          [cluster]
+          ssh = "pgfork-local"
+          at = "$addr"
+          addresses = "172.30.0.0/16"
+          name_servers = ["1.1.1.1"]
+          [cluster.worker]
+          outside = "$nic"
+          [[control]]
+          name = "ctl-0"
+          [[worker]]
+          name = "worker-0"
+          [worker.storage.pools.local]
+          file = "/var/lib/virtax/pool.img"
+          size = "64GiB"
+          EOF
+          ./virtax-install up cluster.toml
+          echo "VIRTAX_API=$addr" >> "$GITHUB_ENV"
+
+      - name: Exercise the release on real microVMs
+        timeout-minutes: ${{ inputs.stress && 220 || 25 }}
+        env:
+          STRESS: ${{ inputs.stress }}
+        run: |
+          set -euo pipefail
+          VIRTAX_API_KEY=$(cat "$RUNNER_TEMP/.virtax-state/api-key")
+          echo "::add-mask::$VIRTAX_API_KEY"
+          export VIRTAX_API_KEY
+          vx cluster version
+          vx node list
+          vx cluster pool
+
+          start_daemon() {
+            pgfork serve "$@" &
+            daemon=$!
+            trap 'kill "$daemon" 2>/dev/null || true' EXIT
+            for _ in {1..30}; do
+              kill -0 "$daemon"
+              if timeout 3 pgfork list >/dev/null 2>&1; then return; fi
+              sleep 1
+            done
+            echo "pgfork did not become ready" >&2
+            exit 1
+          }
+          proof() {
+            echo "::group::$*"
+            local file=$1
+            shift
+            timeout -k 10s "${limit:-7m}" python3 -u "proofs/$file" "$@" 2>&1 | sed -uE 's#(postgres(ql)?://[^: ]+:)[^@ ]+@#\1***@#g'
+            echo "::endgroup::"
+          }
+
+          start_daemon
+          proof cost.py
+          if [[ "$STRESS" == true ]]; then
+            # Start each batch on a fresh database to release accumulated layers.
+            for batch in {1..10}; do
+              echo "Randomized report batch $batch / 10"
+              limit=20m proof move.py 100
+            done
+          else
+            proof move.py 30
+          fi
+          proof once.py
+          limit=2m proof cut.py copy_killed
+          proof stay.py 100
+          proof migrate.py
+          for version in 16 17 18; do proof migrate.py --postgres "$version" --rename-only; done
+          proof vacuum.py
+          proof sessions.py
+          proof detach.py
+          kill "$daemon"
+          wait "$daemon"
+          trap - EXIT
+
+          if [[ "$STRESS" == true ]]; then
+            # This test owns its daemon.
+            limit=15m proof crash.py 20 move
+          fi
+
+          export PGSSLROOTCERT="$RUNNER_TEMP/tls.crt"
+          openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj /CN=localhost \
+            -addext subjectAltName=IP:127.0.0.1 -keyout "$RUNNER_TEMP/tls.key" -out "$PGSSLROOTCERT"
+          start_daemon --tls-cert "$PGSSLROOTCERT" --tls-key "$RUNNER_TEMP/tls.key"
+          PGFORK_TLS_URL=$(pgfork create proof-tls --idle 0)
+          echo "::add-mask::$PGFORK_TLS_URL"
+          export PGFORK_TLS_URL
+          proof tls_move.py --branch proof-tls
+          pgfork delete proof-tls
+          pgfork list --json | jq -e '.branches == []'
+          kill "$daemon"
+          wait "$daemon"
+          trap - EXIT

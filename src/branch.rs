@@ -13,10 +13,12 @@ use tokio::sync::{Mutex, Notify, RwLock, RwLockReadGuard, watch};
 use tokio::time::{sleep, timeout};
 use virtax::{Arrival, Client, Disk, DiskId, Machine, MachineId, Phase, Point, Size};
 
-use crate::cleanup::END_SESSIONS;
+use crate::cleanup::{LIMIT, end_sessions};
+use crate::moving::Copy;
+use crate::proxy::Session;
 use crate::vm::{self, COPIED, HISTORY_OF, LAYER_LIMIT, Meta, TAG, within};
 
-/// At Virtax's limit of 64 a snapshot is never taken and a sleep never ends, so a branch stops well before it.
+/// At Virtax's limit of 64 a snapshot is never taken, and a sleep may never end, so a branch stops well before it.
 const MOST_LAYERS: usize = 50;
 /// How many copies of its disk a branch keeps as its history.
 const HISTORY_KEPT: usize = 60;
@@ -55,6 +57,13 @@ pub struct Branch {
     pub asking: AtomicUsize,
     /// Why the last copy for history was not made, for `pgfork list`.
     pub note: StdMutex<Option<String>>,
+    /// Those that pgfork can move, because it can read what they say.
+    pub sessions: StdMutex<Vec<Arc<Session>>>,
+    /// Copies of its VM in which reports that ran here go on.
+    pub copies: StdMutex<Vec<Arc<Copy>>>,
+    /// One move at a time, and how many there have been. Taken before `ops`.
+    pub moving: Arc<Mutex<u32>>,
+    pub watcher: Mutex<crate::guard::Watcher>,
     /// Told when the branch is deleted, so its tasks end.
     pub gone: watch::Sender<bool>,
 }
@@ -84,6 +93,10 @@ impl Branch {
             sent: AtomicBool::new(false),
             asking: AtomicUsize::new(0),
             note: StdMutex::new(None),
+            sessions: StdMutex::default(),
+            copies: StdMutex::default(),
+            moving: Arc::default(),
+            watcher: Mutex::default(),
             gone: watch::channel(false).0,
         }))
     }
@@ -190,7 +203,7 @@ impl Branch {
     /// Tried once and before new clients get in, because it ends every session there is.
     pub async fn end_stale_sessions(&self) {
         if self.stale.swap(false, Relaxed)
-            && let Err(error) = vm::psql(&self.client, &self.id, END_SESSIONS, 15).await
+            && let Err(error) = vm::psql(&self.client, &self.id, &end_sessions(), LIMIT).await
         {
             eprintln!("{}: could not end the sessions from before the restart: {error:#}", self.name());
         }
@@ -214,6 +227,9 @@ impl Branch {
     /// Puts the branch to sleep. Ok(Some(why)) means it stays awake for an ordinary reason.
     /// A timer's attempt gives way to anything; `asked` is the user's own command, which waits its turn.
     pub async fn sleep(&self, asked: bool) -> Result<Option<String>> {
+        let Ok(_still) = self.moving.try_lock() else {
+            return Ok(Some("reports are being moved off it".into()));
+        };
         let _ops = match asked {
             true => self.ops.lock().await,
             false => match self.ops.try_lock() {
@@ -297,13 +313,26 @@ impl Branch {
 
     /// Why the branch can take no snapshot and not sleep now. At either limit Virtax gives no error, it only waits.
     pub async fn no_room(&self) -> Result<Option<String>> {
-        let layers = vm::layers(&self.id).await?.map_or(0, |layers| layers.count);
-        if layers >= MOST_LAYERS {
-            return Ok(Some(format!(
-                "{} has {layers} of the {LAYER_LIMIT} memory layers that Virtax allows. Delete forks of it, the newest \
-                 first. Stopping and starting its VM also clears them, but ends its sessions",
-                self.name()
-            )));
+        if let Some(layers) = vm::layers(&self.id).await? {
+            if layers.count >= MOST_LAYERS {
+                return Ok(Some(format!(
+                    "{} has {} of the {LAYER_LIMIT} memory layers that Virtax allows. Delete forks of it, the newest \
+                     first. Stopping and starting its VM also clears them, but ends its sessions",
+                    self.name(),
+                    layers.count
+                )));
+            }
+        } else {
+            // Off the worker we can count surviving forks and report copies, even after a restart.
+            // They can share layers, so never display this as the worker's actual count.
+            let forks = self.client.machines().list().tag(TAG).label("pgfork.parent", self.name());
+            let count = within("counting forks", 10, forks).await?.len();
+            if count + 1 >= MOST_LAYERS {
+                return Ok(Some(format!(
+                    "{} has {count} forks or copies and no local layer count. Delete some forks first",
+                    self.name()
+                )));
+            }
         }
         vm::pool_full(&self.client, self.size.memory).await
     }
@@ -360,8 +389,7 @@ impl Branch {
         Ok(())
     }
 
-    /// The newest copy in the history that is at least `at` old.
-    /// The newest copy that was at least this old when the user asked.
+    /// The newest copy in the history that was at least `at` old when the user asked.
     pub async fn copy_at(&self, at: Duration, asked: Instant) -> Result<Disk> {
         if let Some(why) = vm::pool_full(&self.client, self.size.memory).await? {
             bail!("{why}");
@@ -387,8 +415,8 @@ impl Branch {
         Ok(())
     }
 
-    /// A snapshot, once all of it is in the pool.
-    pub async fn snapshot(&self) -> Result<Point> {
+    /// A snapshot once all of it is in the pool, and the pause duration when measured locally.
+    pub async fn snapshot(&self) -> Result<(Point, Option<Duration>)> {
         let _ops = self.ops.lock().await;
         if let Some(why) = self.no_room().await? {
             bail!("{why}");
@@ -398,13 +426,15 @@ impl Branch {
         if wanted == Phase::Stopped {
             return Err(self.stopped());
         }
-        let (runs, mut made) = (wanted == Phase::Running, None);
+        let (runs, mut made, mut paused) = (wanted == Phase::Running, None, None);
+        // Virtax 0.1.22 captures a running VM atomically. When the worker record is local we can
+        // also measure the pause and resume as soon as the layer changes, before the push completes.
+        let pause = runs && vm::layers(&self.id).await?.is_some();
         let taken = async {
             let mut before = None;
-            if runs {
-                // Virtax freezes memory and disk one after the other. Paused, the VM changes neither in between.
-                // It runs on while Virtax finishes a merge of its memory layers first.
+            if pause {
                 vm::arrived("pausing the VM", 120, machine.pause().wait()).await?;
+                paused = Some(Instant::now());
                 before = Some(vm::layers(&self.id).await?.context("the worker has no record of the VM's memory")?);
             }
             let began = Instant::now();
@@ -418,22 +448,23 @@ impl Branch {
                     Err(error) => return Err(error),
                 }
             };
+            // Keep the id before waiting for Ready so even a failed or timed-out capture can be removed.
             made = Some(point.id.clone());
             match before {
                 Some(before) => vm::taken(&self.id, &before).await?,
-                // The snapshot of a sleeping VM is what the sleep has saved, unless somebody with `vx` has just woken it.
                 None if within("reading the machine", 5, machine.get()).await?.wanted == wanted => {}
-                None => bail!("the VM of {} was woken or stopped during the snapshot", self.name()),
+                None => bail!("the VM of {} changed state during the snapshot", self.name()),
             }
             Ok(point)
         }
         .await;
-        if runs {
+        if pause {
             // Whatever happened: its clients wait until then.
             vm::resume(&self.client, &self.id).await;
         }
+        let still = paused.map(|paused: Instant| paused.elapsed());
         let kept = match taken {
-            Ok(point) => vm::ready_point(&self.client, &point, 300).await,
+            Ok(point) => vm::ready_point(&self.client, &point, 300).await.map(|point| (point, still)),
             Err(error) => Err(error),
         };
         if let (Err(_), Some(point)) = (&kept, &made) {
@@ -442,8 +473,8 @@ impl Branch {
         kept
     }
 
-    /// Puts the gate right if the VM fell asleep or woke without pgfork: a wake can come late, and somebody with `vx`
-    /// can do either.
+    /// Puts it right if the VM fell asleep, woke or was paused without pgfork: an order can come late, and somebody with
+    /// `vx` can give one.
     pub async fn check(self: &Arc<Self>) {
         let Ok(ops) = self.ops.try_lock() else { return };
         let machine = self.client.machine(&self.id);
@@ -456,6 +487,11 @@ impl Branch {
                 drop(ops);
                 drop(self.awake().await);
             }
+            // Not for a snapshot of pgfork's own, which holds `ops`.
+            Phase::Paused => match vm::arrived("resuming the VM", 30, machine.resume().wait()).await {
+                Ok(_) => eprintln!("{}: its VM was paused, and runs on now", self.name()),
+                Err(error) => eprintln!("{}: {error:#}", self.name()),
+            },
             Phase::Hibernated if !asleep => match self.gate.try_write() {
                 Ok(mut gate) if self.asking.load(Relaxed) == 0 => *gate = true,
                 // A client waits: for an answer, or with the gate in hand to send or to connect. TCP sends again what

@@ -681,12 +681,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "rustix",
  "serde",
  "serde_json",
  "socket2",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
+ "tokio-util",
  "virtax",
 ]
 
@@ -1401,9 +1404,9 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "virtax"
-version = "0.1.17"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "808ad28cbe7f34f7189fdab52d5785f925fbb27aae2f0cbd12bb14637b6b9127"
+checksum = "fd9586793415922d0b74610bb5d0ecdc43bf5e6159dcf7a560d34c8d38eaf85a"
 dependencies = [
  "prost",
  "prost-types",
@@ -1418,9 +1421,9 @@ dependencies = [
 
 [[package]]
 name = "virtax-client"
-version = "0.1.17"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddd706b242284d146852b0a5a2657f3acad84cb2186aa17d8ec6d4eb5ee8353"
+checksum = "3f29f052fb5135cb5e2d7c08f3a297129f55e94ee23a47c9d67b7b08452935bc"
 dependencies = [
  "base64",
  "bytes",
@@ -1442,9 +1445,9 @@ dependencies = [
 
 [[package]]
 name = "virtax-cluster-proto"
-version = "0.1.17"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dfbdab51bfc2211b05f645868e8cca8e95f47407566876e65165d9a266692e5"
+checksum = "d27ac322fec812cdf9c1e22063a0cb8e1a111b0b678d31a6ac8989fab1dd7bbc"
 dependencies = [
  "prost",
  "prost-types",
@@ -1457,9 +1460,9 @@ dependencies = [
 
 [[package]]
 name = "virtax-control-api"
-version = "0.1.17"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4b131e093c7bfa3dc8bbe61a484cd2e3e662e3ae08bbc38d65175d82454eef0"
+checksum = "0ed2d315ccfa1db2b4d6393cd8b29e41be3c38b007d1820654880eec57676667"
 dependencies = [
  "prost",
  "prost-types",
@@ -1474,9 +1477,9 @@ dependencies = [
 
 [[package]]
 name = "virtax-machine"
-version = "0.1.17"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c1d145f024c26669fff7f913060626e030768b9f7724e56851ae13e2fcaf60b"
+checksum = "41b2dbad8ac050e53f15b6addec826c0a7307b12c60cf83e0b581167943b2243"
 dependencies = [
  "prost",
  "prost-types",

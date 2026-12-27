@@ -7,12 +7,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
+use tokio_util::io::{ReaderStream, StreamReader, simplex};
 use virtax::{
-    Arrival, Arriving, Bytes, Client, Disk, DiskId, DiskState, Ended, Error, Exec, Exhausted, Machine, MachineId,
-    NetworkId, Phase, Point, PointId, PointState, StoreId, Typed, Written,
+    Arrival, Arriving, Bytes, Client, Disk, DiskId, DiskState, Ended, Error, Exec, Exhausted, Health, Machine,
+    MachineId, Member, Membership, NetworkId, NodeName, Phase, Placement, Point, PointId, PointState, StoreId,
+    TunnelTo, Typed, Written,
 };
 
 pub const TAG: &str = "pgfork";
@@ -128,14 +131,14 @@ pub async fn resume(client: &Client, id: &MachineId) {
     }
 }
 
-/// A new machine's start, with the server's "no room" said in plain words.
-pub async fn started(name: &str, memory: Bytes, ask: impl Fn() -> Arriving) -> Result<Machine> {
+/// A new machine's start, with the server's "no room" said in plain words after `patience`.
+pub async fn started(name: &str, memory: Bytes, patience: Duration, ask: impl Fn() -> Arriving) -> Result<Machine> {
     let no_room = |why: Option<String>| {
         let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
         // The worker reports a change of its memory only when it is more than 1 GiB.
         anyhow!("the server has no room for {name}: it needs {memory} of free memory, and up to 1 GiB more on top{why}")
     };
-    match timeout(Duration::from_secs(60), with_room(name, Duration::from_secs(12), ask)).await {
+    match timeout(Duration::from_secs(60), with_room(name, patience, ask)).await {
         Err(_) => bail!("{name} did not start within 60 s"),
         Ok(Err(Error::Exhausted(Exhausted::NoRoom { why, .. }))) => Err(no_room(why)),
         Ok(Err(error)) => bail!("starting {name}: {error}"),
@@ -178,7 +181,13 @@ pub async fn ready_point(client: &Client, point: &Point, secs: u64) -> Result<Po
 
 /// Runs SQL as the postgres user inside the VM, through its local socket, and returns what psql printed.
 pub async fn psql(client: &Client, id: &MachineId, sql: &str, secs: u64) -> Result<String> {
-    let psql = ["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-d", "postgres"];
+    psql_in(client, id, "postgres", sql, secs).await
+}
+
+pub async fn psql_in(client: &Client, id: &MachineId, database: &str, sql: &str, secs: u64) -> Result<String> {
+    // As a connection string, because psql would take some names for one.
+    let database = format!("dbname='{}'", database.replace('\\', "\\\\").replace('\'', "\\'"));
+    let psql = ["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-d", &database];
     exec(client, id, &psql, "postgres", sql, secs).await
 }
 
@@ -200,13 +209,19 @@ pub async fn sync(client: &Client, id: &MachineId) -> Result<()> {
     exec(client, id, &["sync"], "root", "", 30).await.map(drop)
 }
 
+/// All that a command is given to read.
+pub fn typed(input: &[u8]) -> impl Stream<Item = Typed> + Send + 'static {
+    let mut pieces: Vec<Typed> = input.chunks(1 << 16).map(|piece| Typed::Chunk(piece.to_vec())).collect();
+    pieces.push(Typed::End);
+    tokio_stream::iter(pieces)
+}
+
 /// Runs a command inside the VM and returns its output. Only an exit code of 0 in the last message is success.
 async fn exec(client: &Client, id: &MachineId, command: &[&str], user: &str, input: &str, secs: u64) -> Result<String> {
-    let program = command[0];
+    let (program, began) = (command[0], Instant::now());
     let exec = Exec::new(command.iter().copied()).user(user).timeout(Duration::from_secs(secs));
-    let typed = tokio_stream::iter([Typed::Chunk(input.as_bytes().to_vec()), Typed::End]);
     let run = async {
-        let mut written = client.machine(id).exec(exec, typed).await?;
+        let mut written = client.machine(id).exec(exec, typed(input.as_bytes())).await?;
         let (mut output, mut errors, mut ended) = (Vec::new(), Vec::new(), None);
         while let Some(part) = written.next().await {
             // Only the last message may say how it ended.
@@ -225,6 +240,9 @@ async fn exec(client: &Client, id: &MachineId, command: &[&str], user: &str, inp
     match ended {
         Some(Ended::Code(0)) => Ok(String::from_utf8_lossy(&output).trim().to_owned()),
         Some(Ended::Code(code)) => bail!("{program} in the VM exited with code {code}: {}", errors.trim()),
+        Some(Ended::Signal(_)) if began.elapsed().as_secs() >= secs => {
+            bail!("{program} in the VM took longer than {secs} s")
+        }
         Some(Ended::Signal(signal)) => bail!("{program} in the VM was ended by {signal}: {}", errors.trim()),
         None => bail!("{program} in the VM ended without an exit code: {}", errors.trim()),
     }
@@ -267,9 +285,15 @@ pub async fn layers(id: &MachineId) -> Result<Option<Layers>> {
     let mut last = None;
     // A read can land in the middle of the worker's write.
     for _ in 0..50 {
-        let text = tokio::fs::read_to_string(HELD)
-            .await
-            .with_context(|| format!("reading {HELD}; pgfork must run on the Virtax worker"))?;
+        let text = match tokio::fs::read_to_string(HELD).await {
+            Ok(text) => text,
+            Err(error)
+                if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error).with_context(|| format!("reading {HELD}")),
+        };
         match parse_held(&text, id.as_str()) {
             Ok(layers) => return Ok(layers),
             Err(error) => last = Some(error),
@@ -317,6 +341,95 @@ pub async fn pool_full(client: &Client, memory: Bytes) -> Result<Option<String>>
     }))
 }
 
+/// The source and chosen destination. Only a single-worker cluster may keep the copy at home.
+pub async fn copy_workers(client: &Client, id: &MachineId, memory: Bytes) -> Result<(NodeName, NodeName)> {
+    let machine = client.machine(id);
+    let (main, nodes) = tokio::try_join!(
+        within("reading the source worker", 5, machine.get()),
+        within("reading the workers", 10, client.nodes()),
+    )?;
+    let home = running_on(&main).context("the source has no stable running worker")?;
+    let workers: Vec<_> = nodes
+        .members
+        .iter()
+        .filter_map(|member| {
+            let Member::Worker(worker) = member else { return None };
+            let eligible = worker.health == Health::Alive
+                && worker.membership == Membership::Serving
+                && worker.placement == Placement::Included
+                && worker.held.is_none()
+                && worker.has.as_ref().is_none_or(|has| has.architecture == main.needs.architecture);
+            let free = || Some(worker.memory_total?.get().saturating_sub(worker.memory_in_use?.get()));
+            Some((&worker.name, if eligible { free() } else { None }))
+        })
+        .collect();
+    Ok((home.clone(), destination(home, &workers, memory)?))
+}
+
+fn destination(home: &NodeName, workers: &[(&NodeName, Option<u64>)], memory: Bytes) -> Result<NodeName> {
+    if !workers.iter().any(|(name, _)| *name == home) {
+        bail!("the source worker is missing from the cluster");
+    }
+    let (worker, free) = workers
+        .iter()
+        .copied()
+        .filter(|(name, _)| workers.len() == 1 || *name != home)
+        .filter_map(|(name, free)| Some((name, free?)))
+        .max_by_key(|(_, free)| *free)
+        .context("no eligible worker has reported its free memory for the copy")?;
+    if free < memory.get() {
+        bail!("a copy needs {memory} of free memory, and {worker} has {}", gib(free));
+    }
+    Ok(worker.clone())
+}
+
+pub fn running_on(machine: &Machine) -> Option<&NodeName> {
+    if machine.phase != Phase::Running
+        || machine.wanted != Phase::Running
+        || machine.moving.is_some()
+        || machine.arriving.is_some()
+    {
+        return None;
+    }
+    machine.on.as_ref()
+}
+
+pub type Reader = Box<dyn AsyncBufRead + Unpin + Send>;
+pub type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// A helper connection or a cancel request. Ordinary database traffic keeps its original TCP socket.
+pub struct Pipe {
+    pub read: Reader,
+    pub write: Writer,
+}
+
+impl Pipe {
+    pub fn tcp(stream: TcpStream) -> Self {
+        let (read, write) = stream.into_split();
+        Self { read: Box::new(BufReader::new(read)), write: Box::new(write) }
+    }
+}
+
+/// Backpressure in both directions without a pump task. Dropping the writer ends the request stream;
+/// dropping an unfinished response cancels the tunnel in Virtax.
+pub async fn tunnel(client: &Client, id: &MachineId, port: u16) -> Result<Pipe> {
+    let (write, sent) = outgoing();
+    let to = TunnelTo::Port { port, address: None };
+    let incoming = within("opening a tunnel", 15, client.machine(id).tunnel(to, sent)).await?;
+    Ok(Pipe { read: replies(incoming), write })
+}
+
+fn replies(incoming: impl Stream<Item = Result<Vec<u8>, Error>> + Send + Unpin + 'static) -> Reader {
+    let bytes = incoming.map(|part| part.map(tokio_util::bytes::Bytes::from).map_err(std::io::Error::other));
+    Box::new(StreamReader::new(bytes))
+}
+
+fn outgoing() -> (Writer, impl Stream<Item = Vec<u8>> + Send) {
+    let (write, read) = simplex::new(64 * 1024);
+    let sent = ReaderStream::with_capacity(read, 64 * 1024).map_while(|part| part.ok().map(|bytes| bytes.to_vec()));
+    (Box::new(write), sent)
+}
+
 /// The address of the VM's Postgres.
 pub fn address(machine: &Machine) -> Result<SocketAddr> {
     let address = machine.shape.nets().find_map(|net| net.address.as_deref());
@@ -329,7 +442,7 @@ pub async fn connect(address: SocketAddr, limit: Duration) -> Result<TcpStream> 
     let began = Instant::now();
     loop {
         // A little longer each time, because on a very busy server the answer can take a while too.
-        let patience = Duration::from_millis(50).max(began.elapsed() / 5);
+        let patience = Duration::from_millis(20).max(began.elapsed() / 5);
         match timeout(patience, TcpStream::connect(address)).await {
             Ok(Ok(stream)) => return Ok(stream),
             _ if began.elapsed() > limit => {
@@ -420,6 +533,39 @@ pub async fn destroy(client: &Client, machine: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_roomiest_other_worker_or_home_only_when_alone() {
+        let (home, a, b) = (NodeName::from("home"), NodeName::from("a"), NodeName::from("b"));
+        let source = (&home, Some(100));
+        let memory = Bytes::new(20);
+        assert_eq!(destination(&home, &[source], memory).unwrap(), home);
+        assert_eq!(destination(&home, &[source, (&a, Some(30)), (&b, Some(20))], memory).unwrap(), a);
+        assert!(destination(&home, &[source, (&a, None), (&b, Some(19))], memory).is_err());
+    }
+
+    #[tokio::test]
+    async fn tunnel_drains_before_eof_and_rejects_writes_after_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut write, sent) = outgoing();
+        let mut read = replies(sent.map(Ok));
+        let data = vec![42; 100_000];
+        let mut received = Vec::new();
+        let send = async {
+            write.write_all(&data).await.unwrap();
+            drop(write);
+        };
+        timeout(Duration::from_secs(2), async {
+            let ((), count) = tokio::join!(send, read.read_to_end(&mut received));
+            assert_eq!(count.unwrap(), data.len());
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, data);
+        let (mut write, sent) = outgoing();
+        drop(sent);
+        assert!(write.write_all(b"gone").await.is_err());
+    }
 
     #[test]
     fn held_counts_the_layers_under_the_top_one() {

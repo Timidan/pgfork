@@ -19,33 +19,38 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsAcceptor;
 use virtax::{
-    Bytes, Client, CreateOci, Disk, DiskId, Egress, Machine, Net, NetworkId, Phase, Point, SecretFile, Size, StoreId,
+    Bytes, Client, CreateOci, Disk, DiskId, Egress, Machine, Net, NetworkId, NodeName, Phase, Point, SecretFile, Size,
+    StoreId,
 };
 
 use crate::branch::{Branch, age};
+use crate::proxy::{self, Place};
 use crate::vm::{self, COPIED, HISTORY_OF, Meta, TAG, within};
-use crate::{Reply, Request, cleanup, proxy};
+use crate::{Reply, Request, cleanup, guard, moving};
 
-const IMAGE: &str = "docker.io/library/postgres:19";
 const PASSWORD_FILE: &str = "/run/secrets/postgres-password";
 /// Virtax takes ports below this and from 30000 on the server.
 const FIRST_PORT: u16 = 5432;
 const FORKS_AT_ONCE: usize = 4;
+/// How long a new branch waits for memory that a delete has just freed.
+const PATIENCE: Duration = Duration::from_secs(12);
 /// The name of every VM's network card.
 const NET: &str = "eth0";
 
 /// What a fork is made from.
-enum Source {
+pub enum Source {
     /// Memory and disk of one instant: the fork carries on where its parent was.
     Snapshot(Point),
     /// A disk from history: Postgres starts on it.
     Copy(Disk),
 }
 
-struct Daemon {
-    client: Client,
+pub struct Daemon {
+    pub client: Client,
     listen: IpAddr,
+    tls: Option<TlsAcceptor>,
     /// A name without a branch is being made, or could not be opened when the daemon started.
     branches: Mutex<BTreeMap<String, Option<Arc<Branch>>>>,
     /// Those of the branches that could not be opened. On another branch their clients would get in with the same password.
@@ -53,7 +58,7 @@ struct Daemon {
 }
 
 /// Serves until it is asked to stop.
-pub async fn serve(listen: IpAddr, socket: &Path) -> Result<String> {
+pub async fn serve(listen: IpAddr, socket: &Path, tls: Option<TlsAcceptor>) -> Result<String> {
     // A session is two open files, also while its branch sleeps. At the usual limit of 1,024 the 503rd would fail.
     let mut files = getrlimit(Resource::Nofile);
     files.current = files.maximum;
@@ -71,7 +76,7 @@ pub async fn serve(listen: IpAddr, socket: &Path) -> Result<String> {
     }
     let commands = UnixListener::bind(socket).with_context(|| format!("opening {}", socket.display()))?;
     std::fs::set_permissions(socket, Permissions::from_mode(0o600))?;
-    let daemon = Arc::new(Daemon { client, listen, branches: Mutex::default(), kept_ports: Mutex::default() });
+    let daemon = Arc::new(Daemon { client, listen, tls, branches: Mutex::default(), kept_ports: Mutex::default() });
     daemon.recover().await?;
     eprintln!("pgfork serves {} branches; commands on {}", daemon.all().len(), socket.display());
     let (mut interrupt, mut terminate) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
@@ -89,17 +94,36 @@ pub async fn serve(listen: IpAddr, socket: &Path) -> Result<String> {
         tokio::spawn(daemon.clone().answer(stream));
     }
     // A snapshot pauses its VM for a moment, and a VM left paused stands still until the next start. So this waits for
-    // each branch's lock, and never gives it back. All else that a stop can leave behind, recover() puts right.
-    let (all, mut locks) = (daemon.all(), Vec::new());
+    // each branch's locks, and never gives them back. All else that a stop can leave behind, recover() puts right.
+    let (all, mut turns, mut locks) = (daemon.all(), Vec::new(), Vec::new());
+    let moved = async {
+        for branch in &all {
+            turns.push(branch.moving.lock().await);
+        }
+    };
+    let moved = timeout(Duration::from_secs(10), moved).await.is_ok();
     let quiet = async {
         for branch in &all {
             locks.push(branch.ops.lock().await);
         }
     };
-    let done = timeout(Duration::from_secs(10), quiet).await.is_ok();
-    std::mem::forget(locks);
-    if !done {
-        bail!("stopped in the middle of its work. If that has left a VM paused, the next start lets it run on");
+    let quiet = timeout(Duration::from_secs(10), quiet).await.is_ok();
+    std::mem::forget((turns, locks));
+    // Their reports have lost their clients.
+    let copies = async {
+        for branch in &all {
+            let copies = branch.copies.lock().unwrap().clone();
+            for copy in copies {
+                vm::left_behind(copy.delete(branch).await);
+            }
+        }
+    };
+    let _ = timeout(Duration::from_secs(10), copies).await;
+    let gone = all.iter().all(|branch| branch.copies.lock().unwrap().is_empty());
+    if !(moved && quiet && gone) {
+        bail!(
+            "stopped in the middle of its work. The next start lets a paused VM run on and deletes a copy that is left"
+        );
     }
     Ok("pgfork has stopped, and the databases run on".into())
 }
@@ -114,7 +138,7 @@ fn valid(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn random_password() -> Result<String> {
+pub fn random_password() -> Result<String> {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -160,18 +184,31 @@ impl Daemon {
         bail!("no port from {FIRST_PORT} to {} is free on {}", FIRST_PORT + 999, self.listen)
     }
 
+    fn url(&self, port: u16, password: &str) -> String {
+        let address = std::net::SocketAddr::new(self.listen, port);
+        let options = if self.tls.is_some() { "?sslmode=verify-full" } else { "" };
+        format!("postgres://postgres{password}@{address}/postgres{options}")
+    }
+
     fn open(&self, branch: Arc<Branch>, listener: TcpListener) {
         branch.touch();
         self.branches.lock().unwrap().insert(branch.name(), Some(branch.clone()));
-        tokio::spawn(proxy::serve(branch.clone(), listener));
+        tokio::spawn(proxy::serve(branch.clone(), listener, self.tls.clone()));
         tokio::spawn(branch.tend());
     }
 
     /// On start: nothing survives from the last run except what Virtax holds, so put that in order.
     async fn recover(self: &Arc<Self>) -> Result<()> {
         let client = &self.client;
-        let (mut machines, mut disks, mut networks, mut stores) =
+        // An order that the last run gave just before it was killed is in no list until Virtax has agreed on it. It takes
+        // one after the other, so once it has looked for a network that doesn't exist, those before are through.
+        if let Err(error) = vm::remove_network(client, &NetworkId::from("pgfork-start")).await {
+            eprintln!("an order of the last run may still come through: {error:#}");
+        }
+        let (mut keep_history, mut disks, mut networks, mut stores) =
             (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
+        // Now, because the first branch that opens may begin a new copy for its history.
+        let all_disks = within("listing disks", 30, client.disks().list().tag(TAG)).await;
         let mut found = within("listing machines", 30, client.machines().list().tag(TAG)).await?;
         // The paused ones first: the last run ended in the middle of their snapshot, and their databases stand still.
         found.sort_by_key(|machine| machine.wanted != Phase::Paused);
@@ -184,7 +221,9 @@ impl Daemon {
                 vm::left_behind(vm::destroy(client, &machine).await);
                 continue;
             }
-            machines.insert(machine.id.to_string());
+            if meta.as_ref().is_none_or(|meta| meta.history > 0) {
+                keep_history.insert(machine.id.to_string());
+            }
             disks.extend(machine.shape.blocks().map(|block| block.disk.clone()));
             networks.extend(machine.shape.nets().map(|net| net.network.clone()));
             stores.extend(machine.labels.get("pgfork.secret").cloned());
@@ -208,9 +247,9 @@ impl Daemon {
                 vm::left_behind(vm::remove_point(client, &point.id).await);
             }
         }
-        for disk in within("listing disks", 30, client.disks().list().tag(TAG)).await? {
-            let history =
-                disk.labels.get(HISTORY_OF).is_some_and(|of| machines.contains(of)) && disk.labels.contains_key(COPIED);
+        for disk in all_disks? {
+            let history = disk.labels.get(HISTORY_OF).is_some_and(|of| keep_history.contains(of))
+                && disk.labels.contains_key(COPIED);
             if ours(&disk.name) && !history && !disks.contains(&disk.id) {
                 vm::left_behind(vm::remove_disk(client, &disk.id).await);
             }
@@ -229,6 +268,13 @@ impl Daemon {
     }
 
     async fn reopen(self: &Arc<Self>, machine: Machine, meta: Meta) -> Result<()> {
+        // Before all that can fail, because its database stands still.
+        let (client, id, paused) = (self.client.clone(), machine.id.clone(), machine.wanted == Phase::Paused);
+        let resumed = tokio::spawn(async move {
+            if paused {
+                vm::resume(&client, &id).await;
+            }
+        });
         // A sleep or a wake cut short by the last stop finishes by itself.
         let machine = vm::settled(&self.client, &machine.id, Duration::from_secs(30)).await?;
         let listener = TcpListener::bind((self.listen, meta.port))
@@ -242,9 +288,7 @@ impl Daemon {
         }
         let daemon = self.clone();
         let opened = tokio::spawn(async move {
-            if machine.wanted == Phase::Paused {
-                vm::resume(&daemon.client, &branch.id).await;
-            }
+            let _ = resumed.await;
             // Those of a sleeping branch end when it wakes.
             if !asleep && machine.wanted != Phase::Stopped {
                 branch.end_stale_sessions().await;
@@ -274,10 +318,16 @@ impl Daemon {
 
     async fn run(self: &Arc<Self>, request: Request) -> Result<String> {
         match request {
-            Request::Create { name, cpus, memory, disk, idle, password } => {
+            Request::Create { name, postgres, worker, cpus, memory, disk, idle, password } => {
                 valid(&name)?;
+                if !(16..=19).contains(&postgres) {
+                    bail!("expected PostgreSQL 16 through 19");
+                }
                 self.reserve(std::slice::from_ref(&name))?;
-                let made = self.create(&name, cpus, Bytes::new(memory), Bytes::new(disk), idle, password).await;
+                let size = Size::new(cpus, Bytes::new(memory));
+                let made = self
+                    .create(&name, worker.map(NodeName::from), (size, Bytes::new(disk)), postgres, idle, password)
+                    .await;
                 if made.is_err() {
                     self.branches.lock().unwrap().remove(&name);
                 }
@@ -311,6 +361,15 @@ impl Daemon {
                 branch.drop_history().await?;
                 Ok(format!("{name} has no history any more"))
             }
+            Request::Move { name, pids, older_than } => {
+                moving::run(self, &self.branch(&name)?, &pids, older_than, None).await
+            }
+            Request::Migrate { name, ddl, lock_timeout, timeout } => {
+                guard::migrate(self, &self.branch(&name)?, &ddl, lock_timeout, timeout).await
+            }
+            Request::Watch { name, lock_wait, dead_tuples, xmin_age } => {
+                guard::poll(self, &self.branch(&name)?, lock_wait, dead_tuples, xmin_age).await
+            }
             Request::Sleep { name } => match self.branch(&name)?.sleep(true).await? {
                 None => Ok(format!("{name} is asleep")),
                 Some(why) => bail!("{name} stays awake: {why}"),
@@ -342,13 +401,13 @@ impl Daemon {
     async fn create(
         &self,
         name: &str,
-        cpus: u32,
-        memory: Bytes,
-        size: Bytes,
+        worker: Option<NodeName>,
+        (size, disk_size): (Size, Bytes),
+        postgres: u8,
         idle: u64,
         password: Option<String>,
     ) -> Result<String> {
-        let client = &self.client;
+        let (client, memory) = (&self.client, size.memory);
         if let Some(why) = vm::pool_full(client, memory).await? {
             bail!("{why}");
         }
@@ -366,10 +425,11 @@ impl Daemon {
         let made = async {
             let create = client.secrets().create_store().name(&label).tag(TAG).secret("password", &password);
             let secret = store.insert(within("keeping the password", 10, create).await?).id.clone();
-            let image = client.disks().from_image(IMAGE).name(&label).tag(TAG);
+            let image =
+                client.disks().from_image(format!("docker.io/library/postgres:{postgres}")).name(&label).tag(TAG);
             let boot = vm::ready_disk(client, "making a disk from the Postgres image", 600, image, &mut disk).await?;
-            if boot.size < size {
-                within("growing the disk", 30, client.disk(&boot.id).grow(size)).await?;
+            if boot.size < disk_size {
+                within("growing the disk", 30, client.disk(&boot.id).grow(disk_size)).await?;
             }
             let net = network
                 .insert(within("making the network", 10, client.networks().create().name(&label).tag(TAG)).await?);
@@ -384,11 +444,16 @@ impl Daemon {
             };
             let file =
                 SecretFile::new(PASSWORD_FILE, client.store(&secret).secret("password")).mode(0o400).user("postgres");
-            let create = self
-                .cold(&meta, Size::new(cpus, memory), &boot.id, &net.id)
-                .env("POSTGRES_PASSWORD_FILE", PASSWORD_FILE)
-                .file(file);
-            let machine = vm::started(name, memory, || create.clone().wait()).await?;
+            let create =
+                self.cold(&meta, size, &boot.id, &net.id).env("POSTGRES_PASSWORD_FILE", PASSWORD_FILE).file(file);
+            let create = match &worker {
+                Some(worker) => create.on(worker),
+                None => create,
+            };
+            let machine = vm::started(name, memory, PATIENCE, || create.clone().wait()).await?;
+            if worker.is_some() && vm::running_on(&machine) != worker.as_ref() {
+                bail!("{name} did not start on the requested worker");
+            }
             // On its first start the image runs a server on a local socket only; the port opens when it is done.
             drop(vm::connect(vm::address(&machine)?, Duration::from_secs(180)).await?);
             // Postgres opens its port a moment before it lets clients in.
@@ -402,7 +467,7 @@ impl Daemon {
         match made {
             Ok(branch) => {
                 self.open(branch, listener);
-                Ok(format!("postgres://postgres{shown}@{}:{port}/postgres", self.listen))
+                Ok(self.url(port, &shown))
             }
             Err(error) => {
                 self.undo(name, disk, network.map(|network| network.id), store.map(|store| store.id)).await;
@@ -461,7 +526,7 @@ impl Daemon {
         }
         let (source, how) = match at {
             None => {
-                let point = parent.snapshot().await?;
+                let (point, _) = parent.snapshot().await?;
                 (Source::Snapshot(point), format!("snapshot {:.2} s", began.elapsed().as_secs_f64()))
             }
             Some(at) => {
@@ -499,7 +564,7 @@ impl Daemon {
         if failed { Err(anyhow!(report)) } else { Ok(report) }
     }
 
-    /// One fork: its own network, its own copy of the source's disk, a VM from both, then clean-up inside it.
+    /// One fork: a VM from the source, then clean-up inside it.
     async fn fork_one(
         &self,
         parent: &Branch,
@@ -509,46 +574,18 @@ impl Daemon {
         idle: Option<u64>,
     ) -> Result<(String, Option<String>)> {
         let client = &self.client;
-        let label = format!("pgfork-{name}");
-        let (mut disk, mut network) = (None, None);
+        let inherited = parent.meta.lock().unwrap().clone();
+        let meta = Meta {
+            branch: name.into(),
+            parent: inherited.branch,
+            port,
+            idle: idle.unwrap_or(inherited.idle),
+            ready: false,
+            secret: inherited.secret,
+            history: 0,
+        };
+        let machine = self.start(source, &meta, parent.size, PATIENCE, None).await?;
         let made = async {
-            let disk_then = match source {
-                Source::Snapshot(point) => point.disk("boot").context("the snapshot has no boot disk")?,
-                Source::Copy(copy) => &copy.id,
-            };
-            // Without a label of its own it would take those of the disk it is a copy of.
-            let copy = client.disk(disk_then).copy().name(&label).tag(TAG).label("pgfork.branch", name);
-            let (net, boot) = tokio::join!(
-                within("making the network", 10, client.networks().create().name(&label).tag(TAG)),
-                vm::ready_disk(client, "copying the disk", 60, copy, &mut disk)
-            );
-            network = net.as_ref().ok().map(|net| net.id.clone());
-            let (net, boot) = (net?, boot?);
-            let inherited = parent.meta.lock().unwrap().clone();
-            // Every label is set: a VM made from a snapshot would otherwise come up claiming to be its parent.
-            let meta = Meta {
-                branch: name.into(),
-                parent: inherited.branch,
-                port,
-                idle: idle.unwrap_or(inherited.idle),
-                ready: false,
-                secret: inherited.secret,
-                history: 0,
-            };
-            // Closed from its first instruction: until clean-up the fork carries on with whatever its parent did.
-            let start = || match source {
-                Source::Snapshot(point) => {
-                    let create = client
-                        .machines()
-                        .create_from_point(&point.id, &boot.id)
-                        .name(name)
-                        .tag(TAG)
-                        .net(Net::new(NET, &net.id).egress(Egress::Nothing));
-                    meta.labels().into_iter().fold(create, |create, (key, value)| create.label(key, value)).wait()
-                }
-                Source::Copy(_) => self.cold(&meta, parent.size, &boot.id, &net.id).wait(),
-            };
-            let machine = vm::started(name, parent.size.memory, start).await?;
             drop(vm::connect(vm::address(&machine)?, Duration::from_secs(60)).await?);
             if let Source::Copy(_) = source {
                 vm::accepting(client, &machine.id, Duration::from_secs(300)).await?;
@@ -562,18 +599,93 @@ impl Daemon {
         match made {
             Ok((branch, warning)) => {
                 self.open(branch, listener);
-                Ok((format!("postgres://postgres@{}:{port}/postgres", self.listen), warning))
+                Ok((self.url(port, ""), warning))
             }
             Err(error) => {
-                self.undo(name, disk, network, None).await;
+                vm::left_behind(vm::destroy(client, &machine).await);
                 Err(error)
             }
         }
     }
 
+    /// Starts a VM from `source`, with a network and a copy of its disk that are its own. If it fails, nothing stays.
+    pub async fn start(
+        &self,
+        source: &Source,
+        meta: &Meta,
+        size: Size,
+        patience: Duration,
+        target: Option<&NodeName>,
+    ) -> Result<Machine> {
+        let (client, name) = (&self.client, &meta.branch);
+        let label = format!("pgfork-{name}");
+        let (mut disk, mut network) = (None, None);
+        let started = async {
+            let disk_then = match source {
+                Source::Snapshot(point) => point.disk("boot").context("the snapshot has no boot disk")?,
+                Source::Copy(copy) => &copy.id,
+            };
+            // Without a label of its own it would take those of the disk it is a copy of.
+            let copy = client.disk(disk_then).copy().name(&label).tag(TAG).label("pgfork.branch", name);
+            let (net, boot) = tokio::join!(
+                within("making the network", 10, client.networks().create().name(&label).tag(TAG)),
+                vm::ready_disk(client, "copying the disk", 60, copy, &mut disk)
+            );
+            network = net.as_ref().ok().map(|net| net.id.clone());
+            let (net, boot) = (net?, boot?);
+            // Closed from its first instruction: until clean-up the VM carries on with whatever its parent did.
+            let start = || match source {
+                Source::Snapshot(point) => {
+                    let create = client
+                        .machines()
+                        .create_from_point(&point.id, &boot.id)
+                        .name(name)
+                        .tag(TAG)
+                        .net(Net::new(NET, &net.id).egress(Egress::Nothing));
+                    let create = match target {
+                        Some(worker) => create.on(worker),
+                        None => create,
+                    };
+                    // Every label is set: it would otherwise come up claiming to be its parent.
+                    meta.labels().into_iter().fold(create, |create, (key, value)| create.label(key, value)).wait()
+                }
+                Source::Copy(_) => self.cold(meta, size, &boot.id, &net.id).wait(),
+            };
+            let machine = vm::started(name, size.memory, patience, start).await?;
+            if let Some(worker) = target
+                && vm::running_on(&machine) != Some(worker)
+            {
+                bail!("{name} did not start on {worker}");
+            }
+            // Only branches serve regular clients over direct TCP. A report copy needs no routable guest address.
+            if meta.port != 0 {
+                vm::address(&machine)?;
+            }
+            Ok(machine)
+        }
+        .await;
+        if started.is_err() {
+            self.undo(name, disk, network, None).await;
+        }
+        started
+    }
+
+    /// Deletes a branch, or a copy that moved reports run in.
     async fn delete(&self, name: &str) -> Result<()> {
+        for branch in self.all() {
+            let copy = branch.copies.lock().unwrap().iter().find(|copy| copy.name == name).cloned();
+            if let Some(copy) = copy {
+                return copy.delete(&branch).await;
+            }
+        }
         let branch = self.branch(name)?;
-        // Waits for a snapshot, a sleep or a wake in progress.
+        // Waits for a move, then for a snapshot, a sleep or a wake in progress. Its copies go first: the password's store
+        // goes with the last VM.
+        let _moving = branch.moving.lock().await;
+        let copies = branch.copies.lock().unwrap().clone();
+        for copy in copies {
+            copy.delete(&branch).await?;
+        }
         let _ops = branch.ops.lock().await;
         let client = &self.client;
         branch.drop_history().await?;
@@ -615,7 +727,7 @@ impl Daemon {
             };
             rows.push(serde_json::json!({
                 "name": meta.branch,
-                "parent": Some(meta.parent).filter(|parent| !parent.is_empty()),
+                "parent": Some(&meta.parent).filter(|parent| !parent.is_empty()),
                 "port": meta.port,
                 "state": state,
                 "sessions": branch.clients.load(Relaxed),
@@ -623,6 +735,7 @@ impl Daemon {
                 "layers": vm::layers(&branch.id).await.ok().flatten().map(|layers| layers.count),
                 "age": branch.made.and_then(|made| made.elapsed().ok()).map_or(0, |age| age.as_secs()),
                 "machine": branch.id.as_str(),
+                "worker": machine.as_ref().and_then(vm::running_on).map(NodeName::as_str),
                 "address": branch.address.ip().to_string(),
                 // How far back it goes, in seconds.
                 "history": branch.history().await.ok().and_then(|copies| Some(age(copies.last()?)?.as_secs())),
@@ -630,6 +743,21 @@ impl Daemon {
                 "waiting": machine.and_then(|machine| machine.waiting),
                 "note": note,
             }));
+            let copies = branch.copies.lock().unwrap().clone();
+            for copy in copies {
+                let machine = within("reading the copy", 5, self.client.machine(&copy.machine.id).get()).await.ok();
+                let there = |session: &&Arc<proxy::Session>| matches!(&*session.place.borrow(), Place::Copy(id) if id == &copy.machine.id);
+                rows.push(serde_json::json!({
+                    "name": copy.name,
+                    "parent": meta.branch,
+                    "state": "copy",
+                    "sessions": branch.sessions.lock().unwrap().iter().filter(there).count(),
+                    "age": copy.machine.made.and_then(|made| made.elapsed().ok()).map_or(0, |age| age.as_secs()),
+                    "machine": copy.machine.id.as_str(),
+                    "worker": machine.as_ref().and_then(vm::running_on).map(NodeName::as_str),
+                    "address": vm::address(&copy.machine).ok().map(|address| address.ip().to_string()),
+                }));
+            }
         }
         for (name, branch) in self.branches.lock().unwrap().iter() {
             if branch.is_none() {
@@ -652,16 +780,28 @@ impl Daemon {
             Some(secs @ 3600..86400) => format!("{}h", secs / 3600),
             Some(secs) => format!("{}d", secs / 86400),
         };
-        let line = |cells: [String; 8]| {
-            let [name, parent, port, state, sessions, layers, history, age] = cells;
-            format!("{name:<20} {parent:<20} {port:>5}  {state:<8} {sessions:>8} {layers:>6} {history:>7} {age:>5}")
+        let line = |cells: [String; 9]| {
+            let [name, parent, port, state, sessions, layers, history, age, worker] = cells;
+            format!(
+                "{name:<20} {parent:<20} {port:>5}  {state:<8} {sessions:>8} {layers:>6} {history:>7} {age:>5}  {worker}"
+            )
         };
-        let titles = ["NAME", "PARENT", "PORT", "STATE", "SESSIONS", "LAYERS", "HISTORY", "AGE"];
+        let titles = ["NAME", "PARENT", "PORT", "STATE", "SESSIONS", "LAYERS", "HISTORY", "AGE", "WORKER"];
         let mut out = vec![line(titles.map(String::from))];
         for row in &rows {
             let [name, parent, port, state, sessions, layers] =
                 ["name", "parent", "port", "state", "sessions", "layers"].map(|key| text(&row[key]));
-            out.push(line([name, parent, port, state, sessions, layers, time(&row["history"]), time(&row["age"])]));
+            out.push(line([
+                name,
+                parent,
+                port,
+                state,
+                sessions,
+                layers,
+                time(&row["history"]),
+                time(&row["age"]),
+                text(&row["worker"]),
+            ]));
             out.extend(["waiting", "note"].iter().filter_map(|key| Some(format!("  {}", row[*key].as_str()?))));
         }
         out.push(format!("Storage pool: {} of room left", vm::gib(room)));

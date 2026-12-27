@@ -31,10 +31,12 @@ try:
     began, most = time.monotonic(), 0
     while time.monotonic() - began < MINUTES * 60:
         time.sleep(10)
-        most = max(most, branches()[NAME]["layers"])
+        layers = branches()[NAME]["layers"]
+        most = max(most, layers) if layers is not None and most is not None else None
     gap = writer.longest_gap(began, time.monotonic())
     oldest = branches()[NAME]["history"]
-    print(f"{MINUTES} minutes of history: it goes back {oldest} s, and the VM never had more than {most} memory layers")
+    layers = f"at most {most} memory layers observed" if most is not None else "memory layer count unavailable"
+    print(f"{MINUTES} minutes of history: it goes back {oldest} s, {layers}")
     print(f"the parent's longest gap between two writes: {gap:.2f} s with history, {without:.2f} s in 30 s without")
     writer.running = False
     writer.join()

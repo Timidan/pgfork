@@ -1,12 +1,15 @@
-//! pgfork: instant branches of a running Postgres, on Virtax microVMs.
+//! pgfork moves running reports off a live Postgres and makes instant branches of it, on Virtax microVMs.
 //!
 //! `pgfork serve` is the daemon. Every other command sends it one line of JSON and prints the answer.
 
 mod branch;
 mod cleanup;
 mod daemon;
+mod guard;
+mod moving;
 mod proxy;
 mod vm;
+mod wire;
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -30,11 +33,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the daemon, on the Virtax server
+    /// Run the daemon where it can reach branch PostgreSQL ports directly
     Serve {
-        /// The address branch ports listen on. The stock image has no TLS, so reach it through an SSH tunnel
+        /// The address branch ports listen on
         #[arg(long, default_value = "127.0.0.1")]
         listen: IpAddr,
+        /// Require TLS 1.3 for client logins on all branches, using this PEM certificate chain
+        #[arg(long, value_name = "PEM", requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key for the listener. The private connection to Postgres stays plaintext
+        #[arg(long, value_name = "PEM", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
     },
     #[command(flatten)]
     Ask(Request),
@@ -46,6 +55,13 @@ pub enum Request {
     /// Create a database
     Create {
         name: String,
+        /// PostgreSQL major version from the official image
+        #[arg(long, default_value_t = 19, value_parser = clap::value_parser!(u8).range(16..=19))]
+        #[serde(default = "default_version")]
+        postgres: u8,
+        /// Place the database on this Virtax worker
+        #[arg(long, value_name = "NAME")]
+        worker: Option<String>,
         #[arg(long, default_value_t = 2)]
         cpus: u32,
         #[arg(long, default_value = "1G", value_parser = memory)]
@@ -75,6 +91,35 @@ pub enum Request {
     List {
         #[arg(long)]
         json: bool,
+    },
+    /// Take running reports off a branch: each goes on in a copy of its VM, and its client stays connected
+    Move {
+        name: String,
+        /// The process IDs that Postgres gives the sessions [default: every session that can move]
+        pids: Vec<i32>,
+        /// Without process IDs: leave alone what has run for less than this many seconds
+        #[arg(long, value_name = "SECONDS", default_value_t = 5)]
+        older_than: u64,
+    },
+    /// Run a table change, moving conflicting reports out of the lock queue
+    Migrate {
+        name: String,
+        /// One ALTER TABLE statement in the postgres database
+        ddl: String,
+        #[arg(long, default_value = "50ms", value_parser = duration_ms)]
+        lock_timeout: u64,
+        #[arg(long, default_value = "60s", value_parser = duration_ms)]
+        timeout: u64,
+    },
+    /// Watch for lock waits and reports holding back vacuum until interrupted
+    Watch {
+        name: String,
+        #[arg(long, default_value = "1s", value_parser = duration_ms)]
+        lock_wait: u64,
+        #[arg(long, default_value_t = 10000, value_parser = clap::value_parser!(u64).range(1..))]
+        dead_tuples: u64,
+        #[arg(long, default_value = "30s", value_parser = duration_ms)]
+        xmin_age: u64,
     },
     /// Copy a branch's disk every so often, so that `fork --at` can go back
     History {
@@ -118,6 +163,19 @@ fn age(text: &str) -> Result<u64, String> {
     number(text, &[('s', 1), ('m', 60), ('h', 3600)]).ok_or_else(|| format!("{text:?} is not a time such as 90s or 2m"))
 }
 
+fn default_version() -> u8 {
+    19
+}
+
+fn duration_ms(text: &str) -> Result<u64, String> {
+    let ms = match text.strip_suffix("ms") {
+        Some(n) => n.parse().ok(),
+        None => age(text).ok().and_then(|secs| secs.checked_mul(1000)),
+    };
+    ms.filter(|n| (1..=i32::MAX as u64).contains(n))
+        .ok_or_else(|| format!("expected a positive time such as 50ms or 1s, got {text:?}"))
+}
+
 fn every(text: &str) -> Result<u64, String> {
     match text {
         "off" => Ok(0),
@@ -153,13 +211,32 @@ async fn run(cli: Cli) -> Result<Reply> {
             .join(".pgfork/pgfork.sock"),
     };
     match cli.command {
-        Command::Serve { listen } => Ok(Reply { ok: true, text: daemon::serve(listen, &socket).await? }),
+        Command::Serve { listen, tls_cert, tls_key } => {
+            let tls = tls_cert.zip(tls_key).map(|(cert, key)| proxy::tls(&cert, &key)).transpose()?;
+            Ok(Reply { ok: true, text: daemon::serve(listen, &socket, tls).await? })
+        }
+        Command::Ask(request @ Request::Watch { .. }) => loop {
+            let reply = ask(&socket, &request).await?;
+            if !reply.ok {
+                return Ok(reply);
+            }
+            if !reply.text.is_empty() {
+                println!("{}", reply.text);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        },
         Command::Ask(request) => ask(&socket, &request).await,
     }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // By itself glibc would raise this limit, and then keep up to 64 MB for each thread that has freed a large buffer.
+    // SAFETY: it only changes a setting of the allocator.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10)
+    };
     match run(Cli::parse()).await {
         Ok(Reply { ok: true, text }) => {
             println!("{text}");
