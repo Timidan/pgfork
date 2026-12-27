@@ -459,6 +459,8 @@ async fn connected(branch: &Arc<Branch>, client: &mut (impl AsyncRead + AsyncWri
             branch.socket_closed();
         }
     } else {
+        // An idle listener can disconnect while its wake probe is armed.
+        let _ = SockRef::from(&backend).set_keepalive(false);
         branch.retire(backend).await;
     }
 }
@@ -578,6 +580,7 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
     async fn run(mut self) -> bool {
         let (shared, branch) = (self.shared, self.shared.branch);
         let mut buffer = vec![0u8; 64 * 1024];
+        let mut probe = None;
         loop {
             if !self.due.is_empty() {
                 self.writing.get_or_insert_with(|| Counted::new(&branch.writing));
@@ -594,6 +597,19 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
                             return false;
                         }
                     }
+                }
+                // On a sealed VM the first outbound notification after wake may wait for
+                // traffic from this socket. Refresh the path without sending SQL or TLS data.
+                _ = branch.woke.notified() => {
+                    let keep = TcpKeepalive::new().with_time(Duration::from_secs(1));
+                    let _ = SockRef::from(self.from_postgres.as_ref()).set_tcp_keepalive(&keep);
+                    probe = Some(Box::pin(sleep(Duration::from_secs(3))));
+                    continue;
+                }
+                _ = async { probe.as_mut().unwrap().await }, if probe.is_some() => {
+                    let _ = SockRef::from(self.from_postgres.as_ref()).set_keepalive(false);
+                    probe = None;
+                    continue;
                 }
                 // A TLS write can finish with ciphertext still buffered. Remain interruptible until it is flushed.
                 written = async {

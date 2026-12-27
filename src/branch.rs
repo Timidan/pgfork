@@ -37,6 +37,8 @@ pub struct Branch {
     pub gate: RwLock<bool>,
     /// Counts finished wakes, so that clients queued behind one take its result.
     wakes: AtomicU64,
+    /// Idle listeners need to reestablish the return path after a successful wake.
+    pub woke: Notify,
     wake_error: StdMutex<Option<String>>,
     started: Instant,
     /// When a byte last moved in either direction, in ms since `started`.
@@ -81,6 +83,7 @@ impl Branch {
             ops: Mutex::new(()),
             gate: RwLock::new([machine.phase, machine.wanted].contains(&Phase::Hibernated)),
             wakes: AtomicU64::new(0),
+            woke: Notify::new(),
             wake_error: StdMutex::new(None),
             started: Instant::now(),
             moved: AtomicU64::new(0),
@@ -186,6 +189,7 @@ impl Branch {
             Ok(()) => {
                 *gate = false;
                 self.touch();
+                self.woke.notify_waiters();
                 eprintln!("{name}: woke in {:.2} s", began.elapsed().as_secs_f64());
                 for socket in std::mem::take(&mut *self.parked.lock().unwrap()) {
                     let branch = self.clone();

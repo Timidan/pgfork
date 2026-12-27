@@ -204,19 +204,28 @@ try:
 
     home = pg_dump()
     settings = {**os.environ, **PLAIN, "LD_LIBRARY_PATH": home}
+    # Give both parallel workers a long COPY. With just one big table, the
+    # other worker can finish its transaction while we are sampling the PIDs.
+    session.query("CREATE TABLE big_second AS TABLE big")
     plain = subprocess.Popen([f"{home}/pg_dump", url], stdout=subprocess.PIPE, env=settings)
     parallel = subprocess.Popen([f"{home}/pg_dump", "-j", "2", "-Fd", "-f", f"{home}/dump", url], env=settings)
-    # Each is in the middle of a table: the plain one because nobody reads what it writes.
+    # The plain dump is blocked on its unread pipe. Stop both other clients mid-COPY.
     dumps = "SELECT pid FROM pg_stat_activity WHERE application_name = 'pg_dump' AND backend_xmin IS NOT NULL"
-    while len(session.query(dumps)) < 4 or len(session.query("TABLE pg_stat_progress_copy")) < 2:
+    until = time.monotonic() + 30
+    while len(session.query(dumps)) < 4 or len(session.query("TABLE pg_stat_progress_copy")) < 3:
+        if time.monotonic() > until:
+            sys.exit("FAIL did not observe the plain dump and both parallel workers copying together")
         time.sleep(0.01)
     run("pkill", "-STOP", "-f", f"{home}/pg_dump -j")
-    pids = [pid for pid, in session.query(dumps)]
-    said, text = fates(*pids)
-    run("pkill", "-CONT", "-f", f"{home}/pg_dump -j")
+    try:
+        pids = [pid for pid, in session.query(dumps)]
+        said, text = fates(*pids)
+    finally:
+        run("pkill", "-CONT", "-f", f"{home}/pg_dump -j")
     size = len(plain.stdout.read())
     shared = [pid for pid in pids if "shares its view of the data" in said.get(pid, ("", ""))[1]]
-    check(shared == pids and size > 20_000_000 and plain.wait() == parallel.wait() == 0,
+    exits = plain.wait(), parallel.wait()
+    check(len(pids) == 4 and shared == pids and size > 20_000_000 and exits == (0, 0),
           "a pg_dump and the helpers of a pg_dump -j stayed, and ended normally", *([] if shared == pids else [text]))
 finally:
     end()
