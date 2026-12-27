@@ -243,25 +243,28 @@ static void calibrate(int in, int out) {
   int pid = marker(out);
   if (pid <= 1) invalid("portal calibration: invalid backend PID");
   size_t size = inspect(pid);
-  struct sample first = probe(in, out, pid, 1);
-  struct sample second = probe(in, out, pid, 0);
-  inspected(size);
-  must(dprintf(in, "\\set ON_ERROR_STOP on\n"), "ending portal calibration");
-  if (__builtin_popcount(first.sources) != 1 || __builtin_popcount(second.sources) != 1)
-    invalid("portal calibration: ambiguous sourceText");
-  if (first.sources != second.sources) invalid("portal calibration: sourceText moved between probes");
-  source_offset = __builtin_ctz(first.sources) * 8;
-  // Both layouts have cursorOptions after strategy. Older servers also have a padded run_once.
+  // ActivePortal can point to a portal that is still starting. Retry only an empty match, never an ambiguous one.
   int matches = 0;
-  for (int i = 0; i + 2 < 64; i++) {
-    if (first.fields[i] != SELECT_PORTAL || second.fields[i] != MULTI_PORTAL) continue;
-    for (int j = i + 2; j <= i + 3 && j < 64; j++) {
-      if (first.fields[j] == ACTIVE && second.fields[j] == ACTIVE) {
-        status_offset = j * 4;
-        matches++;
+  for (int tries = 0; tries < 10 && !matches; tries++) {
+    struct sample first = probe(in, out, pid, 1);
+    struct sample second = probe(in, out, pid, 0);
+    if (__builtin_popcount(first.sources) != 1 || __builtin_popcount(second.sources) != 1)
+      invalid("portal calibration: ambiguous sourceText");
+    if (first.sources != second.sources) invalid("portal calibration: sourceText moved between probes");
+    source_offset = __builtin_ctz(first.sources) * 8;
+    // Both layouts have cursorOptions after strategy. Older servers also have a padded run_once.
+    for (int i = 0; i + 2 < 64; i++) {
+      if (first.fields[i] != SELECT_PORTAL || second.fields[i] != MULTI_PORTAL) continue;
+      for (int j = i + 2; j <= i + 3 && j < 64; j++) {
+        if (first.fields[j] == ACTIVE && second.fields[j] == ACTIVE) {
+          status_offset = j * 4;
+          matches++;
+        }
       }
     }
   }
+  inspected(size);
+  must(dprintf(in, "\\set ON_ERROR_STOP on\n"), "ending portal calibration");
   if (!matches) invalid("portal calibration: no active status matched both probes");
   if (matches > 1) invalid("portal calibration: ambiguous active status");
 }
