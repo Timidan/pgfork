@@ -2,7 +2,7 @@
 //! had reached, and its client stays connected.
 //!
 //! For a moment such a report runs twice. Two rules make sure that only one run ever counts:
-//! 1. The copy goes on only once the live run has been told to end, and has. What that one said meanwhile is nobody's
+//! 1. The client hears the copy only once the live run has been told to end, and has. What that one said meanwhile is nobody's
 //!    answer: a function may have caught the cancel, and have gone on with something else.
 //! 2. No client hears "done" for something that exists only in the copy.
 
@@ -260,6 +260,7 @@ impl Report {
 struct Still {
     report: Report,
     held: Held,
+    cut: Option<oneshot::Sender<oneshot::Sender<Vec<u8>>>>,
     decide: oneshot::Sender<Verdict>,
 }
 
@@ -524,18 +525,20 @@ async fn look(
     Ok(may)
 }
 
-/// Asks each session to pass nothing on.
-async fn hold(reports: Vec<Report>, fates: &mut Fates) -> Vec<Still> {
+/// Reserve the sessions. Interactive dumps also need to stop client requests.
+async fn hold(reports: Vec<Report>, stream: bool, fates: &mut Fates) -> Vec<Still> {
     let mut asked = Vec::new();
+    let count = reports.len();
     for report in reports {
         let ((held, told), (decide, verdict)) = (oneshot::channel(), oneshot::channel());
-        report.session.order(Order { ended: report.ended, held, verdict });
-        asked.push((report, told, decide));
+        let (cut, wait) = stream.then(oneshot::channel).unzip();
+        report.session.order(Order { ended: report.ended, held, cut: wait.map(|rx| (count, rx)), verdict });
+        asked.push((report, told, cut, decide));
     }
     let (until, mut still) = (tokio::time::Instant::now() + Duration::from_secs(1), Vec::new());
-    for (report, told, decide) in asked {
+    for (report, told, cut, decide) in asked {
         match timeout_at(until, told).await {
-            Ok(Ok(held)) => still.push(Still { report, held, decide }),
+            Ok(Ok(held)) => still.push(Still { report, held, cut, decide }),
             _ => stays(
                 fates,
                 report.pid,
@@ -787,10 +790,11 @@ pub async fn run(
         let staged = if source == target { Ok(()) } else { stage(branch, &ahead, target, &reports, until).await };
         let held = Instant::now();
         let expired = until.is_some_and(|deadline| held >= deadline);
-        let still = if staged.is_ok() && !expired { hold(reports, &mut fates).await } else { Vec::new() };
+        let stream = source != target && !reports.iter().any(Report::dump);
+        let still = if staged.is_ok() && !expired { hold(reports, stream, &mut fates).await } else { Vec::new() };
         // Remember only failures before the handoff. A pending cancellation or
         // broken stream must never turn into permission to retry DDL.
-        let missed: Vec<_> = if until.is_some() {
+        let mut missed: Vec<_> = if until.is_some() {
             open.iter().filter(|o| !still.iter().any(|s| s.report.pid == o.pid)).map(|o| o.pid).collect()
         } else {
             Vec::new()
@@ -805,7 +809,10 @@ pub async fn run(
             let copy = format!("{name}.{}", *turn);
             let (tell, made) = oneshot::channel();
             tokio::spawn(make(daemon.clone(), branch.clone(), copy, ahead, workers.clone(), turn, tell));
-            pauses.push(hand_over(still, made, (&helper, shell), (source, target), held, until, &mut fates).await?);
+            pauses.push(
+                hand_over(still, made, (&helper, shell), (source, target), held, until, (&mut fates, &mut missed))
+                    .await?,
+            );
         }
         // A short report can finish while another is moving. Check its original
         // transaction after releasing the holds, outside the client pause.
@@ -826,17 +833,56 @@ pub async fn run(
 /// From the held sessions to their verdicts. If anything goes wrong before production is told, they stay there. Returns
 /// how long production stood still.
 async fn hand_over(
-    still: Vec<Still>,
+    mut still: Vec<Still>,
     made: oneshot::Receiver<Result<Made>>,
     (helper, mut production): (&Helper<'_>, Shell),
     (source, target): (&NodeName, &NodeName),
     held: Instant,
     until: Option<Instant>,
-    fates: &mut Fates,
+    (fates, missed): (&mut Fates, &mut Vec<i32>),
 ) -> Result<Option<Duration>> {
-    let ready = async {
-        let (copy, _needed, paused, turn) = made.await??;
+    let streaming = still.iter().all(|s| s.cut.is_some());
+    let prepare_copy = async {
+        let (copy, needed, paused, turn) = made.await??;
         let ready = prepare(&copy, helper, &production.server, &still, held).await?;
+        anyhow::Ok((copy, needed, ready, paused, turn))
+    };
+    let budget = if source == target { LONGEST_HOLD } else { REMOTE_READY };
+    let limit = |end: Instant| tokio::time::Instant::from_std(until.map_or(end, |stop| stop.min(end)));
+    // A live source can continue throughout transfer and startup. The guard's
+    // absolute deadline still applies, including while rows are flowing.
+    let mut deadline = limit(held + budget);
+    let preparing = if streaming { limit(held + LONGEST_HOLD) } else { deadline };
+    let (copy, _needed, mut ready, paused, turn) = timeout_at(preparing, prepare_copy)
+        .await
+        .unwrap_or_else(|_| {
+            if until.is_some_and(|end| Instant::now() >= end) {
+                Err(anyhow!("migration deadline expired before handoff"))
+            } else if streaming {
+                Err(anyhow!("the copy did not finish starting while streaming"))
+            } else {
+                Err(anyhow!("the copy was not ready after {} s", budget.as_secs()))
+            }
+        })
+        .context("nothing was moved, and all reports run on where they were")?;
+    if streaming {
+        deadline = limit(Instant::now() + budget);
+    }
+    let ready = async {
+        for s in &mut still {
+            let Some(cut) = s.cut.take() else { continue };
+            let Some((berth, boundary)) = ready.get_mut(&s.report.pid) else { continue };
+            let (tx, rx) = oneshot::channel();
+            if cut.send(tx).is_err() {
+                ready.remove(&s.report.pid);
+                continue;
+            }
+            let Ok(overlap) = rx.await else {
+                ready.remove(&s.report.pid);
+                continue;
+            };
+            s.held.catch_up(boundary, &mut berth.read, berth.write.as_mut().context("copy closed")?, &overlap).await?;
+        }
         // Placement may have changed during the two captures. Check it before cancelling anything.
         let branch = helper.branch;
         let main = branch.client.machine(&branch.id);
@@ -850,8 +896,6 @@ async fn hand_over(
         }
         anyhow::Ok((ready, paused, turn))
     };
-    let budget = if source == target { LONGEST_HOLD } else { REMOTE_READY };
-    let deadline = tokio::time::Instant::from_std(until.map_or(held + budget, |end| end.min(held + budget)));
     let ready = timeout_at(deadline, ready).await;
     // A ready future can win timeout_at even on its first poll after a scheduling delay.
     let ready = match ready {
@@ -869,7 +913,12 @@ async fn hand_over(
             Some(at) if still.report.session.release(Place::Decided(at.0.copy.machine.id.clone())) => {
                 go.push((still, at))
             }
-            _ => stays(fates, still.report.pid, "it ended, changed or was cancelled before its copy was ready"),
+            _ => {
+                if streaming && until.is_some() {
+                    missed.push(still.report.pid);
+                }
+                stays(fates, still.report.pid, "it ended, changed or was cancelled before its copy was ready");
+            }
         }
     }
     if go.is_empty() {

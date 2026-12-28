@@ -486,7 +486,9 @@ impl Daemon {
             .create_oci(boot, size)
             .name(&meta.branch)
             .tag(TAG)
-            .args(["postgres", "-c", &shared_buffers, "-c", &max_connections])
+            // On a copy-on-write disk, zeroing a whole new WAL segment stalls
+            // every writer at rollover. Keep normal synchronous WAL flushes.
+            .args(["postgres", "-c", &shared_buffers, "-c", &max_connections, "-c", "wal_init_zero=off"])
             .net(Net::new(NET, net).egress(Egress::Nothing));
         meta.labels().into_iter().fold(create, |create, (key, value)| create.label(key, value))
     }

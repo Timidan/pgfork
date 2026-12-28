@@ -6,6 +6,7 @@ On shared hardware, --no-benchmark checks placement and correctness only.
 """
 
 import argparse, math, re, subprocess, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from pg import Pg, begin, branches, end, fill, pgfork, urls
@@ -105,8 +106,22 @@ def trial(source, target, benchmark):
             state = f"SELECT state FROM pg_stat_activity WHERE pid={pid}"
             if live.query(state) != [["active"]]:
                 raise SystemExit(f"FAIL report {pid} was not running on {source}")
-            said = pgfork("move", NAME, pid)
-            after = time.time()
+            # Keep reading the same socket during the transfer. Anchor the write
+            # window to the CLI return, even when the next row arrives later.
+            def move():
+                return pgfork("move", NAME, pid), time.time()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                initial, last, gap = row, time.monotonic(), 0
+                pending = pool.submit(move)
+                for row in rows:
+                    now = time.monotonic()
+                    gap = max(gap, now - last)
+                    last = now
+                    if pending.done():
+                        break
+                said, after = pending.result()
+            print(f"reader advanced from row {initial} to {row}, longest gap {gap:.3f} s", flush=True)
             print(said.strip(), flush=True)
             if not re.search(rf"^moved\s+pid {pid}\b", said, re.M):
                 raise SystemExit(f"FAIL no evidence that pid {pid} moved")

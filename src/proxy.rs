@@ -44,7 +44,7 @@ pub(crate) const WATCH: TcpKeepalive =
 #[derive(Clone, PartialEq)]
 pub enum Place {
     Production,
-    /// From nowhere, while its copy is made. If its client cancels, it goes on with production at once.
+    /// Reserved for a move. Until the cut, a streaming report still answers from production.
     Held,
     /// From nowhere, until it is known how its report has ended on production. This identifies its copy.
     Decided(MachineId),
@@ -63,6 +63,8 @@ pub struct Order {
     /// How many answers had ended when its report was looked at. None for a dump, which may be anywhere in its transaction.
     pub ended: Option<usize>,
     pub held: oneshot::Sender<Held>,
+    /// For a remote report, keep forwarding until asked for the overlap.
+    pub cut: Option<(usize, oneshot::Receiver<oneshot::Sender<Vec<u8>>>)>,
     /// Dropped without a verdict, it stays where it is.
     pub verdict: oneshot::Receiver<Verdict>,
 }
@@ -81,6 +83,7 @@ pub struct Held {
 pub struct Boundary {
     acknowledged: u64,
     sent: u64,
+    started: bool,
 }
 
 impl Held {
@@ -91,7 +94,41 @@ impl Held {
         let acknowledged = fields.next()?.parse::<u64>().ok()?;
         let waiting = fields.next()?.parse::<u32>().ok()?;
         let sent = acknowledged.checked_add(u64::from(waiting))?;
-        (fields.next().is_none() && self.up == got && self.down <= sent).then_some(Boundary { acknowledged, sent })
+        (fields.next().is_none() && self.up == got && self.down <= sent).then_some(Boundary {
+            acknowledged,
+            sent,
+            started: false,
+        })
+    }
+
+    /// The copy starts at its TCP acknowledgement. Only the bytes preceding the
+    /// snapshot are known to agree. Check every later byte before cancelling.
+    pub async fn catch_up(
+        &self,
+        boundary: &mut Boundary,
+        read: &mut (impl AsyncRead + Unpin),
+        write: &mut (impl AsyncWrite + Unpin),
+        overlap: &[u8],
+    ) -> Result<()> {
+        let end = self.down + overlap.len() as u64;
+        if overlap.is_empty() || end <= boundary.acknowledged {
+            return Ok(());
+        }
+        write.write_all(b"G").await?;
+        let mut pos = boundary.acknowledged;
+        let mut buf = [0; 8192];
+        while pos < end {
+            let n = (end - pos).min(buf.len() as u64) as usize;
+            read.read_exact(&mut buf[..n]).await?;
+            let skip = self.down.saturating_sub(pos).min(n as u64) as usize;
+            let start = pos.saturating_sub(self.down) as usize;
+            if buf[skip..n] != overlap[start..start + (n - skip)] {
+                bail!("the streams disagree before handoff");
+            }
+            pos += n as u64;
+        }
+        *boundary = Boundary { acknowledged: end, sent: end, started: true };
+        Ok(())
     }
 }
 
@@ -445,10 +482,10 @@ async fn connected(branch: &Arc<Branch>, client: &mut (impl AsyncRead + AsyncWri
             Err(_) => false,
             Ok(()) => {
                 let (down, due, ends, writing) = (opening.asked, VecDeque::new(), false, None);
-                let down = Down { shared: &shared, from_postgres, to_client, down, due, ends, writing, ordered };
+                let down = Down { shared: &shared, from_postgres, to_client, down, due, ends, writing };
                 tokio::select! {
                     _ = shared.to_backend(from_client, to_postgres) => false,
-                    postgres_closed = down.run() => postgres_closed,
+                    postgres_closed = down.run(ordered) => postgres_closed,
                 }
             }
         }
@@ -571,23 +608,19 @@ struct Down<'s, 'a, W> {
     ends: bool,
     /// While some do, nothing is read from production, and it may have more.
     writing: Option<Counted<'a>>,
-    ordered: mpsc::Receiver<Order>,
 }
 
 impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
     /// Says whether production has closed the connection. Else the client has.
     /// No gate on this way: a client that stops reading would hold it and block the next wake.
-    async fn run(mut self) -> bool {
+    async fn run(mut self, mut ordered: mpsc::Receiver<Order>) -> bool {
         let (shared, branch) = (self.shared, self.shared.branch);
         let mut buffer = vec![0u8; 64 * 1024];
         let mut probe = None;
         loop {
-            if !self.due.is_empty() {
-                self.writing.get_or_insert_with(|| Counted::new(&branch.writing));
-            }
-            let read = tokio::select! {
+            tokio::select! {
                 biased;
-                Some(order) = self.ordered.recv() => {
+                Some(order) = ordered.recv() => {
                     let moved = self.follow(order).await;
                     shared.session.place.send_replace(Place::Production);
                     match moved {
@@ -611,28 +644,32 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
                     probe = None;
                     continue;
                 }
-                // A TLS write can finish with ciphertext still buffered. Remain interruptible until it is flushed.
-                written = async {
-                    self.to_client.write_all_buf(&mut self.due).await?;
-                    self.to_client.flush().await
-                }, if self.writing.is_some() => {
-                    if written.is_err() {
-                        return false;
-                    }
-                    (self.writing, self.ends) = (None, false);
-                    continue;
-                }
-                read = self.from_postgres.read(&mut buffer), if self.writing.is_none() => read.unwrap_or(0),
-            };
-            branch.touch();
-            *shared.asking.lock().unwrap() = None;
-            if read == 0 {
-                return true;
+                read = self.forward(&mut buffer) => match read {
+                    Ok(0) => return true,
+                    Err(_) => return false,
+                    _ => {}
+                },
             }
-            self.down += read as u64;
-            self.ends |= shared.said(&buffer[..read]);
-            self.due.extend(&buffer[..read]);
         }
+    }
+
+    /// Both normal operation and a pending move use the same interruptible
+    /// flush. A TLS write can finish with ciphertext still buffered.
+    async fn forward(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if !self.due.is_empty() || self.writing.is_some() {
+            self.writing.get_or_insert_with(|| Counted::new(&self.shared.branch.writing));
+            self.to_client.write_all_buf(&mut self.due).await?;
+            self.to_client.flush().await?;
+            (self.writing, self.ends) = (None, false);
+        }
+        let n = self.from_postgres.read(buffer).await.unwrap_or(0);
+        let data = &buffer[..n];
+        self.shared.branch.touch();
+        *self.shared.asking.lock().unwrap() = None;
+        self.down += data.len() as u64;
+        self.ends |= self.shared.said(data);
+        self.due.extend(data);
+        Ok(n)
     }
 
     /// Carries out an order. Ok: the session's answers come from production again. An error ends it.
@@ -659,7 +696,7 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
         };
         let dump = order.ended.is_none();
         let production = self.from_postgres.as_ref();
-        let began = Instant::now();
+        let mut began = Instant::now();
         while option(production, libc::TIOCOUTQ).unwrap_or(1) > 0 {
             if began.elapsed() > Duration::from_millis(50) {
                 return Ok(());
@@ -673,6 +710,38 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
         if order.held.send(held).is_err() {
             return Ok(());
         }
+        if let Some((reports, mut cut)) = order.cut {
+            // Share one overlap budget across the move, even with many reports.
+            let limit = MOST_KEPT / reports;
+            let mut overlap = Vec::new();
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = place.wait_for(|p| *p == Place::Production) => return Ok(()),
+                    reply = &mut cut => {
+                        began = Instant::now();
+                        if !reply.is_ok_and(|tx| tx.send(overlap).is_ok()) {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    read = self.forward(&mut buffer) => {
+                        let n = read?;
+                        if n == 0 {
+                            bail!("production closed while the report was streaming");
+                        }
+                        if self.ends || shared.session.wire.lock().unwrap().says.ending() || overlap.len() + n > limit {
+                            return Ok(());
+                        }
+                        if overlap.len() + n > overlap.capacity() && overlap.capacity() * 2 > limit {
+                            overlap.reserve_exact(limit - overlap.len());
+                        }
+                        overlap.extend_from_slice(&buffer[..n]);
+                    }
+                }
+            }
+        }
         let verdict = tokio::select! {
             _ = place.wait_for(|place| *place == Place::Production) => return Ok(()),
             verdict = order.verdict => verdict,
@@ -685,8 +754,8 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
 
         // Production has been told to end the report. The copy goes on once it has, so it must not sleep.
         self.writing.get_or_insert_with(|| Counted::new(&shared.branch.writing));
-        // No read is allowed between the hold and this verdict. Never splice past the copy's last byte.
-        let Boundary { acknowledged, sent } = boundary;
+        // No read is allowed between the cut and this verdict.
+        let Boundary { acknowledged, sent, started } = boundary;
         if self.down > sent {
             bail!("production passed the verified copy boundary during the hold");
         }
@@ -745,13 +814,15 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
 
         // The copy goes on.
         shared.session.place.send_replace(Place::Copy(berth.copy.machine.id.clone()));
-        berth
-            .write
-            .as_mut()
-            .context("the copy lost its writer")?
-            .write_all(b"G")
-            .await
-            .context("telling the copy to go on")?;
+        if !started {
+            berth
+                .write
+                .as_mut()
+                .context("the copy lost its writer")?
+                .write_all(b"G")
+                .await
+                .context("telling the copy to go on")?;
+        }
         let _ = moved.send(began.elapsed());
         if dump {
             *pen = berth.write.take();
@@ -880,6 +951,19 @@ mod tests {
         let held = Held { up: 10, down: 100, stamp: 0 };
         assert_eq!(held.boundary("10 80 20\n").unwrap().acknowledged, 80);
         assert!(held.boundary("10 80 19\n").is_none());
+    }
+
+    #[tokio::test]
+    async fn replay_must_match_and_leave_the_next_byte_for_the_client() {
+        let held = Held { up: 10, down: 100, stamp: 0 };
+        let mut boundary = held.boundary("10 98 2").unwrap();
+        let mut copy = &b"ab1234"[..];
+        held.catch_up(&mut boundary, &mut copy, &mut tokio::io::sink(), b"123").await.unwrap();
+        assert_eq!((boundary.acknowledged, copy), (103, &b"4"[..]));
+
+        let mut boundary = held.boundary("10 101 1").unwrap();
+        assert!(held.catch_up(&mut boundary, &mut &b"x3"[..], &mut tokio::io::sink(), b"123").await.is_err());
+        assert!(!boundary.started);
     }
 
     #[tokio::test]
