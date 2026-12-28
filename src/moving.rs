@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use socket2::SockRef;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, OwnedMutexGuard, oneshot, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::time::{timeout, timeout_at};
 use tokio_stream::StreamExt;
 use virtax::{Exec, Machine, MachineId, NodeName, Point, Written};
@@ -23,7 +23,7 @@ use virtax::{Exec, Machine, MachineId, NodeName, Point, Written};
 use crate::branch::Branch;
 use crate::cleanup;
 use crate::daemon::{Daemon, Source, random_password};
-use crate::proxy::{Boundary, Held, Order, Place, Session, Verdict, WATCH};
+use crate::proxy::{Boundary, Held, Order, Place, Replay, Session, Verdict, WATCH};
 use crate::vm::{self, Meta};
 
 /// Compiled from far-end.c by build.rs.
@@ -38,7 +38,7 @@ const PLAIN: &str = "set client_encoding = 'UTF8'; set search_path = pg_catalog;
 /// Before the decision, dropping the hold safely resumes production. A remote pool read can take
 /// tens of seconds. Let the copy finish starting and be reclaimed off the client path in that case.
 const LONGEST_HOLD: Duration = Duration::from_secs(15);
-const REMOTE_READY: Duration = Duration::from_secs(3);
+pub(crate) const REMOTE_READY: Duration = Duration::from_secs(3);
 
 /// The program of far-end.c in a branch's VM. It runs before the snapshot is taken, so it runs in the copy too.
 struct Helper<'a> {
@@ -260,7 +260,7 @@ impl Report {
 struct Still {
     report: Report,
     held: Held,
-    cut: Option<oneshot::Sender<oneshot::Sender<Vec<u8>>>>,
+    cut: Option<mpsc::Sender<Replay>>,
     decide: oneshot::Sender<Verdict>,
 }
 
@@ -531,7 +531,7 @@ async fn hold(reports: Vec<Report>, stream: bool, fates: &mut Fates) -> Vec<Stil
     let count = reports.len();
     for report in reports {
         let ((held, told), (decide, verdict)) = (oneshot::channel(), oneshot::channel());
-        let (cut, wait) = stream.then(oneshot::channel).unzip();
+        let (cut, wait) = stream.then(|| mpsc::channel(1)).unzip();
         report.session.order(Order { ended: report.ended, held, cut: wait.map(|rx| (count, rx)), verdict });
         asked.push((report, told, cut, decide));
     }
@@ -844,7 +844,23 @@ async fn hand_over(
     let streaming = still.iter().all(|s| s.cut.is_some());
     let prepare_copy = async {
         let (copy, needed, paused, turn) = made.await??;
-        let ready = prepare(&copy, helper, &production.server, &still, held).await?;
+        let mut ready = prepare(&copy, helper, &production.server, &still, held).await?;
+        // A single report can drain its backlog while still making progress.
+        // A batch must cut together, without waiting for one member to replay.
+        if let [s] = still.as_mut_slice()
+            && let Some(cut) = &s.cut
+            && let Some((berth, boundary)) = ready.get_mut(&s.report.pid)
+        {
+            let (tx, rx) = oneshot::channel();
+            if cut.send(Replay::Prefix(tx)).await.is_ok()
+                && let Ok(prefix) = rx.await
+            {
+                let write = berth.write.as_mut().context("copy closed")?;
+                s.held.catch_up(boundary, &mut berth.read, write, &prefix, Some(cut)).await?;
+            } else {
+                ready.remove(&s.report.pid);
+            }
+        }
         anyhow::Ok((copy, needed, ready, paused, turn))
     };
     let budget = if source == target { LONGEST_HOLD } else { REMOTE_READY };
@@ -868,20 +884,32 @@ async fn hand_over(
     if streaming {
         deadline = limit(Instant::now() + budget);
     }
-    let ready = async {
+    let cut_deadline = deadline;
+    let mut tails = Vec::new();
+    let cut_all = async {
         for s in &mut still {
             let Some(cut) = s.cut.take() else { continue };
-            let Some((berth, boundary)) = ready.get_mut(&s.report.pid) else { continue };
-            let (tx, rx) = oneshot::channel();
-            if cut.send(tx).is_err() {
-                ready.remove(&s.report.pid);
+            if !ready.contains_key(&s.report.pid) {
                 continue;
             }
-            let Ok(overlap) = rx.await else {
+            let (tx, rx) = oneshot::channel();
+            if cut.send(Replay::Cut(tx)).await.is_ok()
+                && let Ok((last, tail)) = rx.await
+            {
+                // Include any time already spent waiting for replay credit.
+                deadline = deadline.min(limit(last + budget));
+                tails.push((s, tail));
+            } else {
                 ready.remove(&s.report.pid);
-                continue;
-            };
-            s.held.catch_up(boundary, &mut berth.read, berth.write.as_mut().context("copy closed")?, &overlap).await?;
+            }
+        }
+    };
+    timeout_at(cut_deadline, cut_all).await.context("nothing was moved, the report did not reach the cut")?;
+    let ready = async {
+        for (s, tail) in tails {
+            let (berth, boundary) = ready.get_mut(&s.report.pid).unwrap();
+            let write = berth.write.as_mut().context("copy closed")?;
+            s.held.catch_up(boundary, &mut berth.read, write, &tail, None).await?;
         }
         // Placement may have changed during the two captures. Check it before cancelling anything.
         let branch = helper.branch;
