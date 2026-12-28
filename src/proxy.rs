@@ -1,7 +1,7 @@
 //! One port per branch. The proxy follows Postgres messages when it can see them. A TLS listener ends encryption here,
 //! so the client keeps its TLS connection even when its report goes on in a copy.
 
-use std::collections::VecDeque;
+use std::io::Cursor;
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -36,6 +36,7 @@ const SSL: u32 = 80_877_103;
 const GSS: u32 = 80_877_104;
 /// How much is kept until it is known whether the client gets it.
 const MOST_KEPT: usize = 64 << 20;
+const REPLY: usize = 64 * 1024;
 /// Detect a silent VM failure. A branch may sleep, so only watch its connection during a move.
 pub(crate) const WATCH: TcpKeepalive =
     TcpKeepalive::new().with_time(Duration::from_secs(5)).with_interval(Duration::from_secs(5)).with_retries(3);
@@ -499,7 +500,7 @@ async fn connected(branch: &Arc<Branch>, client: &mut (impl AsyncRead + AsyncWri
         match first.await {
             Err(_) => false,
             Ok(()) => {
-                let (down, due, ends, writing) = (opening.asked, VecDeque::new(), false, None);
+                let (down, due, ends, writing) = (opening.asked, Cursor::new(Vec::with_capacity(REPLY)), false, None);
                 let down = Down { shared: &shared, from_postgres, to_client, down, due, ends, writing };
                 tokio::select! {
                     _ = shared.to_backend(from_client, to_postgres) => false,
@@ -621,7 +622,7 @@ struct Down<'s, 'a, W> {
     /// How many bytes production has sent on this connection.
     down: u64,
     /// Those that wait for the client. It may be slow to read, and must not keep its report here by that.
-    due: VecDeque<u8>,
+    due: Cursor<Vec<u8>>,
     /// The end of an answer is among them. What it says is done must reach the client, so nothing is risked until then.
     ends: bool,
     /// While some do, nothing is read from production, and it may have more.
@@ -633,7 +634,6 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
     /// No gate on this way: a client that stops reading would hold it and block the next wake.
     async fn run(mut self, mut ordered: mpsc::Receiver<Order>) -> bool {
         let (shared, branch) = (self.shared, self.shared.branch);
-        let mut buffer = vec![0u8; 64 * 1024];
         let mut probe = None;
         loop {
             tokio::select! {
@@ -662,7 +662,7 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
                     probe = None;
                     continue;
                 }
-                read = self.forward(&mut buffer) => match read {
+                read = self.forward(None) => match read {
                     Ok(Some(0)) => return true,
                     Err(_) => return false,
                     _ => {}
@@ -671,24 +671,35 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
         }
     }
 
-    /// Both normal operation and a pending move use the same interruptible
-    /// flush. None marks a completed flush, since a TLS write alone can
-    /// leave ciphertext buffered. Some(n) counts newly read source bytes.
-    async fn forward(&mut self, buffer: &mut [u8]) -> std::io::Result<Option<usize>> {
-        if !self.due.is_empty() || self.writing.is_some() {
-            self.writing.get_or_insert_with(|| Counted::new(&self.shared.branch.writing));
-            self.to_client.write_all_buf(&mut self.due).await?;
-            self.to_client.flush().await?;
-            (self.writing, self.ends) = (None, false);
+    /// Keep the cursor across interruptions, including a pending TLS flush.
+    async fn flush(&mut self) -> std::io::Result<()> {
+        self.to_client.write_all_buf(&mut self.due).await?;
+        self.to_client.flush().await?;
+        self.due.get_mut().clear();
+        self.due.set_position(0);
+        (self.writing, self.ends) = (None, false);
+        Ok(())
+    }
+
+    /// Normally forward in one turn. During a move, let follow record the
+    /// overlap before flushing and observe each completed flush separately.
+    async fn forward(&mut self, room: Option<usize>) -> std::io::Result<Option<usize>> {
+        if !self.due.get_ref().is_empty() {
+            self.flush().await?;
             return Ok(None);
         }
-        let n = self.from_postgres.read(buffer).await.unwrap_or(0);
-        let data = &buffer[..n];
+        let mut source = (&mut self.from_postgres).take(room.unwrap_or(REPLY) as u64);
+        let n = source.read_buf(self.due.get_mut()).await.unwrap_or(0);
         self.shared.branch.touch();
         *self.shared.asking.lock().unwrap() = None;
-        self.down += data.len() as u64;
-        self.ends |= self.shared.said(data);
-        self.due.extend(data);
+        self.down += n as u64;
+        self.ends |= self.shared.said(self.due.get_ref());
+        if n > 0 {
+            self.writing = Some(Counted::new(&self.shared.branch.writing));
+            if room.is_none() {
+                self.flush().await?;
+            }
+        }
         Ok(Some(n))
     }
 
@@ -735,9 +746,8 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
             let mut limit = MOST_KEPT / reports;
             let mut allowed = None;
             let mut overlap = Vec::new();
-            let mut buffer = vec![0; 64 * 1024];
             loop {
-                let room = allowed.map_or(buffer.len(), |n: usize| n.saturating_sub(overlap.len()).min(buffer.len()));
+                let room = allowed.map_or(REPLY, |n: usize| n.saturating_sub(overlap.len()).min(REPLY));
                 tokio::select! {
                     biased;
                     _ = place.wait_for(|p| *p == Place::Production) => return Ok(()),
@@ -763,7 +773,7 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
                             break;
                         }
                     },
-                    read = self.forward(&mut buffer[..room]), if room > 0 || !self.due.is_empty() || self.writing.is_some() => {
+                    read = self.forward(Some(room)), if room > 0 || !self.due.get_ref().is_empty() => {
                         let Some(n) = read? else {
                             if allowed.is_some() {
                                 began = Instant::now();
@@ -779,7 +789,7 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
                         if overlap.len() + n > overlap.capacity() && overlap.capacity() * 2 > limit {
                             overlap.reserve_exact(limit - overlap.len());
                         }
-                        overlap.extend_from_slice(&buffer[..n]);
+                        overlap.extend_from_slice(self.due.get_ref());
                     }
                 }
             }
@@ -893,7 +903,7 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
     ) -> Result<()> {
         let shared = self.shared;
         self.writing = None;
-        self.to_client.write_all_buf(&mut self.due).await?;
+        self.flush().await?;
         let (mut read, mut buffer, mut from_copy) = (late.len(), late, false);
         // Its own, so that the shared one says that a request is answered only when the client has the answer.
         let mut says = shared.session.wire.lock().unwrap().says.clone();

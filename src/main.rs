@@ -44,6 +44,9 @@ enum Command {
         /// PEM private key for the listener. The private connection to Postgres stays plaintext
         #[arg(long, value_name = "PEM", requires = "tls_cert")]
         tls_key: Option<PathBuf>,
+        /// Create from a trusted, pinned, never-booted postgres image disk instead of pulling its tag. Repeat once per major
+        #[arg(long, value_name = "ID")]
+        image_disk: Vec<String>,
     },
     #[command(flatten)]
     Ask(Request),
@@ -211,9 +214,9 @@ async fn run(cli: Cli) -> Result<Reply> {
             .join(".pgfork/pgfork.sock"),
     };
     match cli.command {
-        Command::Serve { listen, tls_cert, tls_key } => {
+        Command::Serve { listen, tls_cert, tls_key, image_disk } => {
             let tls = tls_cert.zip(tls_key).map(|(cert, key)| proxy::tls(&cert, &key)).transpose()?;
-            Ok(Reply { ok: true, text: daemon::serve(listen, &socket, tls).await? })
+            Ok(Reply { ok: true, text: daemon::serve(listen, &socket, tls, image_disk).await? })
         }
         Command::Ask(request @ Request::Watch { .. }) => loop {
             let reply = ask(&socket, &request).await?;

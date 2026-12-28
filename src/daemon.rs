@@ -49,6 +49,7 @@ pub enum Source {
 
 pub struct Daemon {
     pub client: Client,
+    images: BTreeMap<u8, DiskId>,
     listen: IpAddr,
     tls: Option<TlsAcceptor>,
     /// A name without a branch is being made, or could not be opened when the daemon started.
@@ -58,7 +59,12 @@ pub struct Daemon {
 }
 
 /// Serves until it is asked to stop.
-pub async fn serve(listen: IpAddr, socket: &Path, tls: Option<TlsAcceptor>) -> Result<String> {
+pub async fn serve(
+    listen: IpAddr,
+    socket: &Path,
+    tls: Option<TlsAcceptor>,
+    image_disks: Vec<String>,
+) -> Result<String> {
     // A session is two open files, also while its branch sleeps. At the usual limit of 1,024 the 503rd would fail.
     let mut files = getrlimit(Resource::Nofile);
     files.current = files.maximum;
@@ -67,6 +73,24 @@ pub async fn serve(listen: IpAddr, socket: &Path, tls: Option<TlsAcceptor>) -> R
     let name = net::SocketAddr::from_abstract_name("pgfork")?;
     let _only = net::UnixListener::bind_addr(&name).context("another `pgfork serve` is running on this server")?;
     let client = Client::from_env().await.context("connecting to Virtax; set VIRTAX_API and VIRTAX_API_KEY")?;
+    let mut images = BTreeMap::new();
+    for id in image_disks {
+        let disk = within("checking --image-disk", 10, client.disk(DiskId::from(id)).get()).await?;
+        if disk.pinned.is_none()
+            || disk.state != virtax::DiskState::Ready
+            || disk.tags.iter().any(|tag| tag == TAG)
+            || disk.labels.contains_key("pgfork.branch")
+        {
+            bail!("--image-disk {} must be ready, pinned and independent of pgfork", disk.id);
+        }
+        let image = disk.says.as_ref().context("--image-disk must be made from a Postgres image")?;
+        let major = (16..=19)
+            .find(|v| image.image == format!("docker.io/library/postgres:{v}"))
+            .context("--image-disk must use docker.io/library/postgres:16 through :19")?;
+        if images.insert(major, disk.id).is_some() {
+            bail!("more than one --image-disk for PostgreSQL {major}");
+        }
+    }
     if let Some(folder) = socket.parent() {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
     }
@@ -76,7 +100,8 @@ pub async fn serve(listen: IpAddr, socket: &Path, tls: Option<TlsAcceptor>) -> R
     }
     let commands = UnixListener::bind(socket).with_context(|| format!("opening {}", socket.display()))?;
     std::fs::set_permissions(socket, Permissions::from_mode(0o600))?;
-    let daemon = Arc::new(Daemon { client, listen, tls, branches: Mutex::default(), kept_ports: Mutex::default() });
+    let daemon =
+        Arc::new(Daemon { client, images, listen, tls, branches: Mutex::default(), kept_ports: Mutex::default() });
     daemon.recover().await?;
     eprintln!("pgfork serves {} branches; commands on {}", daemon.all().len(), socket.display());
     let (mut interrupt, mut terminate) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
@@ -425,9 +450,15 @@ impl Daemon {
         let made = async {
             let create = client.secrets().create_store().name(&label).tag(TAG).secret("password", &password);
             let secret = store.insert(within("keeping the password", 10, create).await?).id.clone();
-            let image =
-                client.disks().from_image(format!("docker.io/library/postgres:{postgres}")).name(&label).tag(TAG);
-            let boot = vm::ready_disk(client, "making a disk from the Postgres image", 600, image, &mut disk).await?;
+            let cached = self.images.get(&postgres);
+            let boot = if let Some(id) = cached {
+                let copy = client.disk(id).copy().name(&label).tag(TAG).label("pgfork.branch", name);
+                vm::ready_disk(client, "copying the pinned Postgres image", 60, copy, &mut disk).await?
+            } else {
+                let image =
+                    client.disks().from_image(format!("docker.io/library/postgres:{postgres}")).name(&label).tag(TAG);
+                vm::ready_disk(client, "making a disk from the Postgres image", 600, image, &mut disk).await?
+            };
             if boot.size < disk_size {
                 within("growing the disk", 30, client.disk(&boot.id).grow(disk_size)).await?;
             }
@@ -451,6 +482,15 @@ impl Daemon {
                 .env("POSTGRES_PASSWORD_FILE", PASSWORD_FILE)
                 .env("POSTGRES_INITDB_ARGS", "--wal-segsize=2")
                 .file(file);
+            // The entrypoint silently reuses an existing database and ignores the new password.
+            // Only this copy, marked on its first boot, may restart with an initialized PGDATA.
+            let create = if cached.is_some() {
+                let fresh = r#"test -e "/.pgfork-$0" || { test ! -e "$PGDATA/PG_VERSION"; touch "/.pgfork-$0"; }
+                    exec docker-entrypoint.sh "$@""#;
+                create.command(["sh", "-ec", fresh, boot.id.as_ref()])
+            } else {
+                create
+            };
             let create = match &worker {
                 Some(worker) => create.on(worker),
                 None => create,
