@@ -39,6 +39,8 @@ const PLAIN: &str = "set client_encoding = 'UTF8'; set search_path = pg_catalog;
 /// tens of seconds. Let the copy finish starting and be reclaimed off the client path in that case.
 const LONGEST_HOLD: Duration = Duration::from_secs(15);
 pub(crate) const REMOTE_READY: Duration = Duration::from_secs(3);
+// At the mean replay rate, leave at least half the cut budget for slower reads and placement checks.
+pub(crate) const REPLAY_DIVISOR: usize = (2 * LONGEST_HOLD.as_millis()).div_ceil(REMOTE_READY.as_millis()) as usize;
 
 /// The program of far-end.c in a branch's VM. It runs before the snapshot is taken, so it runs in the copy too.
 struct Helper<'a> {
@@ -692,7 +694,7 @@ async fn prepare(
     Ok(ready)
 }
 
-/// Dumps can issue more requests during transfer. Prefetch their base before holding the client.
+/// Fetch the base before the hold so only the dirty delta needs the pool during startup.
 async fn stage(branch: &Branch, ahead: &Point, target: &NodeName, until: Option<Instant>) -> Result<()> {
     let point = branch.client.point(ahead);
     let fetch = async {
@@ -771,10 +773,10 @@ pub async fn run(
         // Across workers let Virtax freeze and thaw the VM within each capture.
         let (ahead, paused) = branch.snapshot(source == target).await?;
         pauses.push(paused);
-        // The base is ready in the pool. A streaming report can keep going while the copy
-        // fetches it, without waiting for the destination to pin every layer first.
+        // Keep the original report running while the destination fetches the base.
+        // Waiting until copy startup to fetch it can consume the entire readiness budget.
         let stream = source != target && !reports.iter().any(Report::dump);
-        let staged = if source == target || stream { Ok(()) } else { stage(branch, &ahead, target, until).await };
+        let staged = if source == target { Ok(()) } else { stage(branch, &ahead, target, until).await };
         let held = Instant::now();
         let expired = until.is_some_and(|deadline| held >= deadline);
         let still = if staged.is_ok() && !expired { hold(reports, stream, &mut fates).await } else { Vec::new() };

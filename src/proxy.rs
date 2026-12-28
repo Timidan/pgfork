@@ -21,7 +21,7 @@ use tokio_rustls::{TlsAcceptor, rustls, server::TlsStream};
 use virtax::MachineId;
 
 use crate::branch::Branch;
-use crate::moving::{Berth, REMOTE_READY};
+use crate::moving::{Berth, REMOTE_READY, REPLAY_DIVISOR};
 use crate::vm;
 use crate::wire::{Form, Wire};
 
@@ -142,7 +142,7 @@ impl Held {
             pos += n as u64;
             if let Some(tx) = live {
                 // Cumulative credit. A full channel just delays the increase.
-                let _ = tx.try_send(Replay::Allow(pos.saturating_sub(start) as usize / 4));
+                let _ = tx.try_send(Replay::Allow(pos.saturating_sub(start) as usize / REPLAY_DIVISOR));
             }
         }
         self.down = end;
@@ -1013,14 +1013,14 @@ mod tests {
     async fn replay_must_match_and_leave_the_next_byte_for_the_client() {
         let mut held = Held { up: 10, down: 100, stamp: 0 };
         let mut boundary = held.boundary("10 98 2").unwrap();
-        let mut copy = &b"ab123456"[..];
+        let mut copy = &b"ab1234567890xy"[..];
         let (tx, mut rx) = mpsc::channel(1);
         let mut commands = Vec::new();
-        held.catch_up(&mut boundary, &mut copy, &mut commands, b"1234", Some(&tx)).await.unwrap();
+        held.catch_up(&mut boundary, &mut copy, &mut commands, b"1234567890", Some(&tx)).await.unwrap();
         assert!(matches!(rx.try_recv(), Ok(Replay::Allow(1))));
-        held.catch_up(&mut boundary, &mut copy, &mut commands, b"5", None).await.unwrap();
+        held.catch_up(&mut boundary, &mut copy, &mut commands, b"x", None).await.unwrap();
         assert_eq!(commands, b"G");
-        assert_eq!((boundary.acknowledged, copy), (105, &b"6"[..]));
+        assert_eq!((boundary.acknowledged, copy), (111, &b"y"[..]));
 
         held.down = 100;
         let mut boundary = held.boundary("10 101 1").unwrap();
