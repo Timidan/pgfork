@@ -844,23 +844,7 @@ async fn hand_over(
     let streaming = still.iter().all(|s| s.cut.is_some());
     let prepare_copy = async {
         let (copy, needed, paused, turn) = made.await??;
-        let mut ready = prepare(&copy, helper, &production.server, &still, held).await?;
-        // A single report can drain its backlog while still making progress.
-        // A batch must cut together, without waiting for one member to replay.
-        if let [s] = still.as_mut_slice()
-            && let Some(cut) = &s.cut
-            && let Some((berth, boundary)) = ready.get_mut(&s.report.pid)
-        {
-            let (tx, rx) = oneshot::channel();
-            if cut.send(Replay::Prefix(tx)).await.is_ok()
-                && let Ok(prefix) = rx.await
-            {
-                let write = berth.write.as_mut().context("copy closed")?;
-                s.held.catch_up(boundary, &mut berth.read, write, &prefix, Some(cut)).await?;
-            } else {
-                ready.remove(&s.report.pid);
-            }
-        }
+        let ready = prepare(&copy, helper, &production.server, &still, held).await?;
         anyhow::Ok((copy, needed, ready, paused, turn))
     };
     let budget = if source == target { LONGEST_HOLD } else { REMOTE_READY };
@@ -869,18 +853,39 @@ async fn hand_over(
     // absolute deadline still applies, including while rows are flowing.
     let mut deadline = limit(held + budget);
     let preparing = if streaming { limit(held + LONGEST_HOLD) } else { deadline };
-    let (copy, _needed, mut ready, paused, turn) = timeout_at(preparing, prepare_copy)
-        .await
-        .unwrap_or_else(|_| {
-            if until.is_some_and(|end| Instant::now() >= end) {
-                Err(anyhow!("migration deadline expired before handoff"))
-            } else if streaming {
-                Err(anyhow!("the copy did not finish starting while streaming"))
-            } else {
-                Err(anyhow!("the copy was not ready after {} s", budget.as_secs()))
-            }
-        })
-        .context("nothing was moved, and all reports run on where they were")?;
+    let (copy, _needed, mut ready, paused, turn) = match timeout_at(preparing, prepare_copy).await {
+        Ok(result) if tokio::time::Instant::now() < preparing => result,
+        _ if until.is_some_and(|end| Instant::now() >= end) => {
+            Err(anyhow!("migration deadline expired before handoff"))
+        }
+        _ if streaming => Err(anyhow!("the copy did not finish starting while streaming")),
+        _ => Err(anyhow!("the copy was not ready after {} s", budget.as_secs())),
+    }
+    .context("nothing was moved, and all reports run on where they were")?;
+
+    // A slow startup leaves a longer prefix to verify. Give live replay its own
+    // bound only while the client keeps making progress. Down::follow drops the
+    // channel on cancellation or three seconds without a completed flush.
+    // A batch must cut together, without waiting for one member to replay.
+    if let [s] = still.as_mut_slice()
+        && let Some(cut) = &s.cut
+        && let Some((berth, boundary)) = ready.get_mut(&s.report.pid)
+    {
+        let replay = async {
+            let (tx, rx) = oneshot::channel();
+            cut.send(Replay::Prefix(tx)).await.map_err(|_| anyhow!("report ended before replay"))?;
+            let prefix = rx.await?;
+            let write = berth.write.as_mut().context("copy closed")?;
+            s.held.catch_up(boundary, &mut berth.read, write, &prefix, Some(cut)).await
+        };
+        let end = limit(Instant::now() + LONGEST_HOLD);
+        tokio::select! {
+            biased;
+            _ = cut.closed() => { ready.remove(&s.report.pid); }
+            _ = tokio::time::sleep_until(end) => bail!("nothing was moved, live replay did not finish in time"),
+            result = replay => result.context("nothing was moved, the streams could not be verified")?,
+        }
+    }
     if streaming {
         deadline = limit(Instant::now() + budget);
     }
