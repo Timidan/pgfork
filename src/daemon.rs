@@ -526,7 +526,7 @@ impl Daemon {
         }
         let (source, how) = match at {
             None => {
-                let (point, _) = parent.snapshot().await?;
+                let (point, _) = parent.snapshot(true).await?;
                 (Source::Snapshot(point), format!("snapshot {:.2} s", began.elapsed().as_secs_f64()))
             }
             Some(at) => {

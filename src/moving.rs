@@ -555,13 +555,13 @@ async fn make(
     branch: Arc<Branch>,
     name: String,
     ahead: Point,
-    target: NodeName,
+    (source, target): (NodeName, NodeName),
     turn: OwnedMutexGuard<u32>,
     made: oneshot::Sender<Result<Made>>,
 ) {
     let mut points = vec![ahead.id];
     let copy = async {
-        let (point, paused) = branch.snapshot().await?;
+        let (point, paused) = branch.snapshot(source == target).await?;
         points.push(point.id.clone());
         if made.is_closed() {
             bail!("nobody waits for the copy any more");
@@ -629,7 +629,9 @@ async fn prepare(
         joined.push(far.order(&format!("join {} {stamp} {server}", still.report.pid)).await?);
     }
     let pids = join(&still.iter().map(|still| still.report.pid).collect::<Vec<_>>());
-    let mut shell = far.shell().await?;
+    // The snapshot includes the initialized psql and its backend. Reattach to
+    // their pipes without another setup and PID round trip during the hold.
+    let mut shell = Shell { psql: Some(far.order("sql").await?), server: server.to_owned() };
     if far.address.is_some() {
         eprintln!("{}: all copy connections use direct TCP", copy.name);
     } else {
@@ -776,12 +778,13 @@ pub async fn run(
                 bail!("a report copy is already running on {name}");
             }
         }
-        let (source, target) =
-            vm::copy_workers(client, &branch.id, branch.size.memory).await.context("nothing was moved")?;
+        let workers = vm::copy_workers(client, &branch.id, branch.size.memory).await.context("nothing was moved")?;
+        let (source, target) = &workers;
         // Saves most of the memory while everybody goes on, so that the one that counts has little left to save.
-        let (ahead, paused) = branch.snapshot().await?;
+        // Across workers let Virtax freeze and thaw the VM within each capture.
+        let (ahead, paused) = branch.snapshot(source == target).await?;
         pauses.push(paused);
-        let staged = if source == target { Ok(()) } else { stage(branch, &ahead, &target, &reports, until).await };
+        let staged = if source == target { Ok(()) } else { stage(branch, &ahead, target, &reports, until).await };
         let held = Instant::now();
         let expired = until.is_some_and(|deadline| held >= deadline);
         let still = if staged.is_ok() && !expired { hold(reports, &mut fates).await } else { Vec::new() };
@@ -801,8 +804,8 @@ pub async fn run(
             *turn += 1;
             let copy = format!("{name}.{}", *turn);
             let (tell, made) = oneshot::channel();
-            tokio::spawn(make(daemon.clone(), branch.clone(), copy, ahead, target.clone(), turn, tell));
-            pauses.push(hand_over(still, made, (&helper, shell), (&source, &target), held, until, &mut fates).await?);
+            tokio::spawn(make(daemon.clone(), branch.clone(), copy, ahead, workers.clone(), turn, tell));
+            pauses.push(hand_over(still, made, (&helper, shell), (source, target), held, until, &mut fates).await?);
         }
         // A short report can finish while another is moving. Check its original
         // transaction after releasing the holds, outside the client pause.

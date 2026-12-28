@@ -420,7 +420,7 @@ impl Branch {
     }
 
     /// A snapshot once all of it is in the pool, and the pause duration when measured locally.
-    pub async fn snapshot(&self) -> Result<(Point, Option<Duration>)> {
+    pub async fn snapshot(&self, measure_pause: bool) -> Result<(Point, Option<Duration>)> {
         let _ops = self.ops.lock().await;
         if let Some(why) = self.no_room().await? {
             bail!("{why}");
@@ -431,9 +431,9 @@ impl Branch {
             return Err(self.stopped());
         }
         let (runs, mut made, mut paused) = (wanted == Phase::Running, None, None);
-        // Virtax 0.1.22 captures a running VM atomically. When the worker record is local we can
-        // also measure the pause and resume as soon as the layer changes, before the push completes.
-        let pause = runs && vm::layers(&self.id).await?.is_some();
+        // Virtax 0.1.22 captures a running VM atomically. Explicitly pausing to time it
+        // adds two control round trips with all writers stopped until resume.
+        let pause = measure_pause && runs && vm::layers(&self.id).await?.is_some();
         let taken = async {
             let mut before = None;
             if pause {
