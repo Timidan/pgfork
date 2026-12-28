@@ -206,9 +206,14 @@ impl Branch {
     /// No client survives a restart of the daemon, but the sessions they had still hold locks and connections.
     /// Tried once and before new clients get in, because it ends every session there is.
     pub async fn end_stale_sessions(&self) {
-        if self.stale.swap(false, Relaxed)
-            && let Err(error) = vm::psql(&self.client, &self.id, &end_sessions(), LIMIT).await
-        {
+        if !self.stale.swap(false, Relaxed) {
+            return;
+        }
+        // A restarted VM can be running before Postgres opens its socket.
+        // Retry only the readiness probe, never the session termination script.
+        if let Err(error) = vm::accepting(&self.client, &self.id, Duration::from_secs(LIMIT)).await {
+            eprintln!("{}: Postgres did not become ready for session cleanup: {error:#}", self.name());
+        } else if let Err(error) = vm::psql(&self.client, &self.id, &end_sessions(), LIMIT).await {
             eprintln!("{}: could not end the sessions from before the restart: {error:#}", self.name());
         }
     }
