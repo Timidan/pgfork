@@ -55,7 +55,7 @@ enum Command {
 /// What the daemon is asked: parsed from the command line, and sent as it is.
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Request {
-    /// Create a database
+    /// Create a database and print its URL, including the generated password
     Create {
         name: String,
         /// PostgreSQL major version from the official image
@@ -74,11 +74,11 @@ pub enum Request {
         /// Seconds without traffic before it goes to sleep; 0 means never
         #[arg(long, default_value_t = 300)]
         idle: u64,
-        /// Read the postgres user's password from this file in place of a random one
+        /// Read the postgres password from this file and omit it from the printed URL
         #[arg(long = "password-file", value_name = "FILE", value_parser = password)]
         password: Option<String>,
     },
-    /// Fork a branch, with its memory, into one or more new branches
+    /// Fork a branch into independent copies that inherit its database roles and passwords
     Fork {
         parent: String,
         #[arg(required = true)]
@@ -124,10 +124,10 @@ pub enum Request {
         #[arg(long, default_value = "30s", value_parser = duration_ms)]
         xmin_age: u64,
     },
-    /// Copy a branch's disk every so often, so that `fork --at` can go back
+    /// Keep the latest 60 disk copies for `fork --at`, using cluster storage
     History {
         name: String,
-        /// The time between two copies while clients use it, such as 1m; "off" stops them and deletes those there are
+        /// Interval while the branch is active, such as 1m. Use "off" to stop and delete its history
         #[arg(value_name = "TIME|off", value_parser = every)]
         every: u64,
     },
@@ -135,7 +135,7 @@ pub enum Request {
     Sleep { name: String },
     /// Wake a sleeping branch
     Wake { name: String },
-    /// Delete branches, each with its VM, disk, network and history
+    /// Delete each named branch with its VM, disk, network and history. Other forks keep their data
     Delete {
         #[arg(required = true)]
         names: Vec<String>,

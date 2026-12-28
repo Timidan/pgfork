@@ -45,8 +45,9 @@ def placement(source, machine=None, target=None):
 
 
 def measure(folder, starts):
-    """Bucket pgbench's per-transaction latencies by completion time, excluding the move itself."""
+    """Score completions and separately show stalls that cross a window boundary."""
     samples = [[], [], []]
+    longest = [0, 0, 0]
     for log in Path(folder).glob("pgbench_log.*"):
         with log.open() as lines:
             for line in lines:
@@ -54,16 +55,20 @@ def measure(folder, starts):
                 if not latency.isdigit():
                     raise SystemExit(f"FAIL pgbench transaction: {line.strip()}")
                 when = int(seconds) + int(micros) / 1e6
-                for start, values in zip(starts, samples):
+                elapsed = int(latency)
+                for i, start in enumerate(starts):
                     if start <= when < start + WINDOW:
-                        values.append(int(latency))
+                        samples[i].append(elapsed)
+                    if start <= when and when - elapsed / 1e6 < start + WINDOW:
+                        longest[i] = max(longest[i], elapsed)
     results = []
-    for phase, values in zip(["before", "during", "after"], samples):
+    for phase, values, peak in zip(["before", "during", "after"], samples, longest):
         if len(values) < 100:
             raise SystemExit(f"FAIL too few transactions {phase} ({len(values)})")
         values.sort()
         tps, p99 = len(values) / WINDOW, values[math.ceil(len(values) * .99) - 1] / 1000
-        print(f"{phase:6} {len(values)} transactions in {WINDOW} s, {tps:.1f} TPS, p99 {p99:.3f} ms")
+        print(f"{phase:6} {len(values)} transactions in {WINDOW} s, {tps:.1f} TPS, p99 {p99:.3f} ms, "
+              f"longest overlapping write {peak / 1000:.3f} ms")
         results.append((tps, p99))
     before, during, after = results
     if during[0] >= min(before[0], after[0]) or during[1] <= max(before[1], after[1]):

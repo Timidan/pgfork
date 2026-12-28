@@ -208,7 +208,6 @@ struct Open {
     vxid: String,
     database: String,
     age: u64,
-    query: String,
 }
 
 /// What far-end.c reads in a session's memory.
@@ -280,8 +279,7 @@ fn open_sql(pids: &[i32], older_than: u64) -> String {
     format!(
         "select coalesce(json_agg(o), '[]') from (
            select a.pid, l.virtualtransaction as vxid, a.datname as database,
-                  extract(epoch from clock_timestamp() - a.xact_start)::bigint as age,
-                  left(regexp_replace(a.query, '\\s+', ' ', 'g'), 60) as query
+                  extract(epoch from clock_timestamp() - a.xact_start)::bigint as age
              from pg_stat_activity a join pg_locks l
                on l.pid = a.pid and l.locktype = 'virtualxid' and l.virtualxid = l.virtualtransaction
             where a.backend_type = 'client backend' and a.pid <> pg_backend_pid() and a.datname is not null and {which}
@@ -1015,8 +1013,8 @@ fn report(
     for (pid, (fate, rest)) in fates {
         let one = open.iter().find(|one| one.pid == *pid);
         let running = one.map_or_else(String::new, |one| format!("running {:>7}  ", time(one.age)));
-        let query = one.filter(|_| *fate == "moved").map_or_else(String::new, |one| format!("{}   ", one.query));
-        lines.push(format!("{fate:<7} pid {pid:<7}  {running}{query}{rest}"));
+        // This also goes to the daemon log and watch events. SQL can contain private values.
+        lines.push(format!("{fate:<7} pid {pid:<7}  {running}{rest}"));
     }
     if !pauses.is_empty() {
         let seconds: Vec<_> = pauses.iter().flatten().map(|pause| format!("{:.2} s", pause.as_secs_f64())).collect();

@@ -21,16 +21,17 @@ def trial(url, branch, long_report=False):
         if session.ask("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid();") != ["f"]:
             raise SystemExit("FAIL expected TLS to end at pgfork")
         pid, marker = session.pid, "tls_" + secrets.token_hex(6)
-        prefix = f"SELECT /* {marker} */"
         pause = (30 if long_report else 10) if branch else 0.2
-        session.begin(f"{prefix} i, repeat('x', 128), CASE WHEN i = 512 THEN pg_sleep({pause}) END "
+        session.begin(f"SELECT '{marker}', i, repeat('x', 128), CASE WHEN i = 512 THEN pg_sleep({pause}) END "
                       "FROM generate_series(1, 1024) i;")
         if branch:
             time.sleep(0.2)
             said = pgfork("move", branch, pid)
-            if not re.search(rf"^moved\s+pid {pid}\s+running\s+\d+ s\s+{re.escape(prefix)}", said, re.M):
+            if marker in said:
+                raise SystemExit("FAIL move report includes SQL contents")
+            if not re.search(rf"^moved\s+pid {pid}\s+running\s+\d+ s\s+-> ", said, re.M):
                 raise SystemExit(f"FAIL no confirmed move of the report on pid {pid}")
-        if session.rest() != [f"{i}|{'x' * 128}|" for i in range(1, 1025)]:
+        if session.rest() != [f"{marker}|{i}|{'x' * 128}|" for i in range(1, 1025)]:
             raise SystemExit("FAIL report rows differ")
         if session.ask("INSERT INTO mine VALUES (pg_backend_pid()::text) RETURNING who;") != [str(pid)]:
             raise SystemExit("FAIL next INSERT did not run on the original backend")
