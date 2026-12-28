@@ -692,24 +692,10 @@ async fn prepare(
     Ok(ready)
 }
 
-/// Ready in the pool does not mean local to the destination. Have the worker
-/// fetch the base while reports are still streaming. Removing the point frees the pin.
-async fn stage(
-    branch: &Branch,
-    ahead: &Point,
-    target: &NodeName,
-    reports: &[Report],
-    until: Option<Instant>,
-) -> Result<()> {
+/// Dumps can issue more requests during transfer. Prefetch their base before holding the client.
+async fn stage(branch: &Branch, ahead: &Point, target: &NodeName, until: Option<Instant>) -> Result<()> {
     let point = branch.client.point(ahead);
-    // The first snapshot itself can outlast a report. A matching ReadyForQuery
-    // makes its hold obsolete. A dump can span several replies, so keep waiting for it.
-    let finished =
-        || reports.iter().all(|r| r.ended.is_some_and(|ended| r.session.wire.lock().unwrap().says.ended != ended));
     let fetch = async {
-        if finished() {
-            return Ok(());
-        }
         let mut state = match point.pin().on(target).await {
             // A pin needs space for the whole disk. A regular start can still work.
             Err(virtax::Error::Exhausted(virtax::Exhausted::NoRoomToPin { .. })) => return Ok(()),
@@ -717,7 +703,7 @@ async fn stage(
         };
         loop {
             let pinned = state.pinned.context("the snapshot lost its pin")?;
-            if pinned.on.contains(target) || finished() {
+            if pinned.on.contains(target) {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -785,10 +771,12 @@ pub async fn run(
         // Across workers let Virtax freeze and thaw the VM within each capture.
         let (ahead, paused) = branch.snapshot(source == target).await?;
         pauses.push(paused);
-        let staged = if source == target { Ok(()) } else { stage(branch, &ahead, target, &reports, until).await };
+        // The base is ready in the pool. A streaming report can keep going while the copy
+        // fetches it, without waiting for the destination to pin every layer first.
+        let stream = source != target && !reports.iter().any(Report::dump);
+        let staged = if source == target || stream { Ok(()) } else { stage(branch, &ahead, target, until).await };
         let held = Instant::now();
         let expired = until.is_some_and(|deadline| held >= deadline);
-        let stream = source != target && !reports.iter().any(Report::dump);
         let still = if staged.is_ok() && !expired { hold(reports, stream, &mut fates).await } else { Vec::new() };
         // Remember only failures before the handoff. A pending cancellation or
         // broken stream must never turn into permission to retry DDL.

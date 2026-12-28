@@ -178,7 +178,13 @@ def branches():
 
 def begin():
     """The proofs call their branches proof-…, so nobody else's may have such a name."""
-    if there := [name for name in branches() if name.startswith("proof-")]:
+    try:
+        existing = branches()
+    except FileNotFoundError:
+        sys.exit(f"Cannot find {PGFORK}. Install pgfork and add it to PATH, or set PGFORK to its path.")
+    except RuntimeError as error:
+        sys.exit(str(error))
+    if there := [name for name in existing if name.startswith("proof-")]:
         sys.exit(f"these branches are in the way, and may be yours: {', '.join(there)}")
 
 

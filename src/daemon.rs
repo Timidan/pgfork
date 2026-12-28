@@ -71,7 +71,12 @@ pub async fn serve(
     setrlimit(Resource::Nofile, files).context("raising the limit of open files")?;
     // Held for as long as it runs: a second daemon would delete what the first one is in the middle of making.
     let name = net::SocketAddr::from_abstract_name("pgfork")?;
-    let _only = net::UnixListener::bind_addr(&name).context("another `pgfork serve` is running on this server")?;
+    let _only = match net::UnixListener::bind_addr(&name) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            bail!("another `pgfork serve` is running on this server")
+        }
+        result => result.context("binding the pgfork daemon lock socket")?,
+    };
     let client = Client::from_env().await.context("connecting to Virtax; set VIRTAX_API and VIRTAX_API_KEY")?;
     let mut images = BTreeMap::new();
     for id in image_disks {

@@ -15,6 +15,7 @@ from reports import NAME, REPORTS, ROWS, Changer, Psql, database, move, pg_dump
 
 WANTED, KINDS = int((sys.argv + ["100"])[1]), {*REPORTS, "pg_dump"}
 answers, problems, told, over = collections.Counter(), [], [], threading.Event()
+reports = {}  # Backend PID -> (kind, report number), known to the clients without printing SQL.
 
 
 def client(who):
@@ -22,6 +23,7 @@ def client(who):
     session = Psql(url, who)
     while not over.is_set():
         kind = random.choice(list(REPORTS))
+        reports[str(session.pid)] = (kind, session.told)
         problem = session.report(kind)
         answers[kind] += 1
         if problem:
@@ -52,9 +54,10 @@ def dumps():
         other = Pg(url)
         with changer.quiet:
             moved = dump()
-            while other.value("""SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
-                                 WHERE application_name = 'pg_dump' AND relation = 't'::regclass""") == "0":
+            while not (pid := other.value("""SELECT min(a.pid) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                                             WHERE application_name = 'pg_dump' AND relation = 't'::regclass""")):
                 time.sleep(0.01)
+            reports[pid] = ("pg_dump", answers["pg_dump"])
             other.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
             other.query("SELECT FROM t LIMIT 1")
         got = read(moved, 3e6)
@@ -92,12 +95,18 @@ try:
     began = time.monotonic()
     while (sum(moved.values()) < WANTED or KINDS - set(moved)) and moves < WANTED and any(one.is_alive() for one in clients):
         time.sleep(random.uniform(0, 3))
+        before = reports.copy()
         content, said = move("--older-than", 0)
         moves += 1
         for line in said.splitlines():
-            if found := re.match(r"moved .* s  (?:/\* (.+?) \*/)?.* its client waited (\S+) s", line):
-                moved[found[1] or "pg_dump"] += 1
+            if found := re.match(r"moved +pid (\d+) +running +\d+ \w+ +-> .* its client waited (\S+) s", line):
                 waits.append(float(found[2]))
+                # A session can finish and start another report while move is returning.
+                report = before.get(found[1])
+                if report is None or reports.get(found[1]) != report:
+                    print(f"     pid {found[1]} changed reports during move, not counted")
+                    continue
+                moved[report[0]] += 1
             elif found := re.match(r"stayed  pid \d+ +running +\d+ \w+  (.*)", line):
                 stayed[found[1]] += 1
             elif " stood still for " in line:
