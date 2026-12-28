@@ -8,9 +8,9 @@ one is a pg_dump with a slow client. Two rows change every few milliseconds. Eac
 moment of the data, and the same session's next write must be on the live database as soon as its report has ended.
 """
 
-import os, subprocess, sys, threading, time
+import subprocess, sys, threading, time
 
-from pg import Pg, begin, branches, end, hardware
+from pg import Pg, begin, branches, end, hardware, libpq
 from reports import NAME, Changer, Psql, database, faults, move, pg_dump
 
 # Every scan of t needs the result of its own sleep. Without that, Postgres may sleep once for every row that it joins.
@@ -44,8 +44,8 @@ def in_psql(kind, minutes):
 
 
 def dumping(minutes):
-    dump = subprocess.Popen([f"{home}/pg_dump", "--exclude-table=log", url], stdout=subprocess.PIPE,
-                            env={**os.environ, "LD_LIBRARY_PATH": home})
+    target, env = libpq(url, LD_LIBRARY_PATH=home)
+    dump = subprocess.Popen([f"{home}/pg_dump", "--exclude-table=log", target], stdout=subprocess.PIPE, env=env)
 
     def rest():
         size, tail = 0, b""

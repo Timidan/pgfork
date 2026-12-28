@@ -9,7 +9,7 @@ import argparse, math, re, subprocess, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from pg import Pg, begin, branches, end, fill, pgfork, urls
+from pg import Pg, begin, branches, end, fill, libpq, pgfork, urls
 
 NAME, WINDOW = "proof-cross", 8
 
@@ -88,8 +88,9 @@ def trial(source, target, benchmark):
         load = None
         try:
             if benchmark:
-                load = subprocess.Popen(["pgbench", "-N", "-n", "-c", "8", "-j", "2", "-l", "-T", "60", url],
-                                        cwd=folder, stdout=subprocess.DEVNULL)
+                database, env = libpq(url)
+                load = subprocess.Popen(["pgbench", "-N", "-n", "-c", "8", "-j", "2", "-l", "-T", "60", database],
+                                        env=env, cwd=folder, stdout=subprocess.DEVNULL)
                 time.sleep(3)
                 if live.value("SELECT count(*) FROM pg_stat_activity WHERE application_name='pgbench'") != "8":
                     raise SystemExit("FAIL expected eight pgbench clients")

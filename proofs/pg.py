@@ -107,15 +107,28 @@ class Writer(threading.Thread):
         return max(b - a for a, b in zip(times, times[1:]))
 
 
+def libpq(url, **settings):
+    """Keep generated passwords out of process arguments and command errors."""
+    parsed = urlparse(url)
+    env = {**os.environ, **settings}
+    if parsed.password is not None:
+        env["PGPASSWORD"] = unquote(parsed.password)
+        address = parsed.netloc.rsplit("@", 1)[1]
+        url = parsed._replace(netloc=f"{parsed.username}@{address}").geturl()
+    return url, env
+
+
 def fill(url, scale):
     """Makes pgbench's tables."""
-    subprocess.run(["pgbench", "-i", "-q", "-s", str(scale), url], check=True, capture_output=True)
+    target, env = libpq(url)
+    subprocess.run(["pgbench", "-i", "-q", "-s", str(scale), target], env=env, check=True, capture_output=True)
 
 
 def pgbench(url, *how):
     """Runs pgbench against its tables until it is told to end."""
-    return subprocess.Popen(["pgbench", *(how or ("-c", "4", "-j", "2")), "-T", "86400", url],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    target, env = libpq(url)
+    return subprocess.Popen(["pgbench", *(how or ("-c", "4", "-j", "2")), "-T", "86400", target],
+                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def damage(session):

@@ -563,11 +563,15 @@ impl<'a> Shared<'a> {
                 continue;
             }
             // Nobody's goodbye is a reason to wake a VM. An awake one is told: it may still have an answer to send.
-            let maybe_asleep = branch.gate.try_read().map_or(true, |gate| *gate);
-            if maybe_asleep && has_left(&mut from_client, &mut buffer, &mut read).await? && *branch.gate.read().await {
-                return Ok(());
-            }
-            let awake = branch.awake().await?;
+            let awake = match branch.gate.try_read().ok().filter(|gate| !**gate) {
+                Some(awake) => awake,
+                None => {
+                    if has_left(&mut from_client, &mut buffer, &mut read).await? && *branch.gate.read().await {
+                        return Ok(());
+                    }
+                    branch.awake().await?
+                }
+            };
             if read == 0 {
                 self.left.store(true, Relaxed);
                 to_postgres.shutdown().await?;

@@ -2,7 +2,7 @@
 
 import atexit, fcntl, os, pty, random, re, shutil, subprocess, tempfile, termios, threading, time
 
-from pg import PGFORK, Pg, branches, pgfork, urls
+from pg import PGFORK, Pg, branches, libpq, pgfork, urls
 
 NAME = "proof-move"
 ROWS = 4000
@@ -57,7 +57,8 @@ class Psql:
     """A real psql that stays open, and has a temporary table to be known by."""
 
     def __init__(self, url, who, **settings):
-        self.process, self.told = self.start(["psql", "-XAtq", url], {**os.environ, **settings}), 0
+        target, env = libpq(url, **settings)
+        self.process, self.told = self.start(["psql", "-XAtq", target], env), 0
         self.pid = int(self.ask(f"""CREATE TEMP TABLE mine AS SELECT '{who}' AS who;
                                     SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 0;
                                     SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;

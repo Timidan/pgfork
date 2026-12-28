@@ -6,21 +6,16 @@ Use --branch NAME to require a real move, or --local to exercise TLS without a m
 """
 
 import argparse, os, re, secrets, time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from pg import branches, pgfork
 from reports import Psql
 
 
 def trial(url, branch, long_report=False):
-    # Keep the password out of argv and prevent URL options from weakening the TLS checks.
-    target = url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
-    login = {}
-    if url.username:
-        login["PGUSER"] = unquote(url.username)
-    if url.password:
-        login["PGPASSWORD"] = unquote(url.password)
-    session = Psql(target, "tls", **login, PGSSLMODE="verify-full", PGGSSENCMODE="disable",
+    # Prevent URL options from weakening the TLS checks. Psql keeps passwords out of argv.
+    target = url._replace(query="", fragment="").geturl()
+    session = Psql(target, "tls", PGSSLMODE="verify-full", PGGSSENCMODE="disable",
                    PGSSLMINPROTOCOLVERSION="TLSv1.3", PGSSLMAXPROTOCOLVERSION="TLSv1.3", PGCONNECT_TIMEOUT="10")
     with session.process:
         if session.ask("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid();") != ["f"]:

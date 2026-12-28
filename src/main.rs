@@ -232,15 +232,22 @@ async fn run(cli: Cli) -> Result<Reply> {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     // By itself glibc would raise this limit, and then keep up to 64 MB for each thread that has freed a large buffer.
     // SAFETY: it only changes a setting of the allocator.
     #[cfg(target_env = "gnu")]
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10)
     };
-    match run(Cli::parse()).await {
+    // Only the daemon serves concurrent clients. A CLI request needs one socket.
+    let cli = Cli::parse();
+    let mut runtime = if matches!(cli.command, Command::Serve { .. }) {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let runtime = runtime.enable_all().build().expect("building the async runtime");
+    match runtime.block_on(run(cli)) {
         Ok(Reply { ok: true, text }) => {
             println!("{text}");
             ExitCode::SUCCESS

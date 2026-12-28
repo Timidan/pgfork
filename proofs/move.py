@@ -8,9 +8,9 @@ milliseconds. `pgfork move` runs again and again until so many reports have move
 show one single moment of the data, and the same session's next write must be on the live database.
 """
 
-import collections, hashlib, os, random, re, subprocess, sys, threading, time
+import collections, hashlib, random, re, subprocess, sys, threading, time
 
-from pg import Pg, begin, end, hardware
+from pg import Pg, begin, end, hardware, libpq
 from reports import NAME, REPORTS, ROWS, Changer, Psql, database, move, pg_dump
 
 WANTED, KINDS = int((sys.argv + ["100"])[1]), {*REPORTS, "pg_dump"}
@@ -35,8 +35,9 @@ def dumps():
 
     def dump(*more):
         # The log grows while nobody writes to the other tables.
-        words = [f"{home}/pg_dump", "--restrict-key=x", "--exclude-table=log", *more, url]
-        return subprocess.Popen(words, stdout=subprocess.PIPE, env={**os.environ, "LD_LIBRARY_PATH": home})
+        target, env = libpq(url, LD_LIBRARY_PATH=home)
+        words = [f"{home}/pg_dump", "--restrict-key=x", "--exclude-table=log", *more, target]
+        return subprocess.Popen(words, stdout=subprocess.PIPE, env=env)
 
     def read(process, rate=None):
         digest, size = hashlib.sha256(), 0

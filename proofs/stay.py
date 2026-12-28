@@ -6,10 +6,10 @@ usage: stay.py [SESSIONS] [--long-report]      (200 unless given)
 Real clients run every kind of thing that must stay, all at the same time and next to three reports that do move.
 """
 
-import argparse, os, re, struct, subprocess, sys, threading, time
+import argparse, re, struct, subprocess, sys, threading, time
 from urllib.parse import quote, urlparse
 
-from pg import Pg, begin, branches, end, hardware, run
+from pg import Pg, begin, branches, end, hardware, libpq, run
 from reports import NAME, Psql, database, move, pg_dump
 
 SLEEP = 9
@@ -93,8 +93,9 @@ class Client(threading.Thread):
     def __init__(self, kind, url, **settings):
         super().__init__(daemon=True)
         self.kind, self.pid, self.said, self.took = kind, None, None, 0
-        self.process = subprocess.Popen(["psql", "-XAtq", url], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True, env={**os.environ, **PLAIN, **settings})
+        target, env = libpq(url, **(PLAIN | settings))
+        self.process = subprocess.Popen(["psql", "-XAtq", target], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, env=env)
         self.process.stdin.write(f"SELECT pg_backend_pid();\n{KINDS[kind][0]}\nSELECT 'done';\n")
         self.process.stdin.close()
         self.start()
@@ -203,12 +204,12 @@ try:
     check(longest[0] < SLEEP + 2, f"none was held up: what takes {SLEEP} s took {longest[0]:.1f} s at most ({longest[1]})")
 
     home = pg_dump()
-    settings = {**os.environ, **PLAIN, "LD_LIBRARY_PATH": home}
+    target, settings = libpq(url, **PLAIN, LD_LIBRARY_PATH=home)
     # Give both parallel workers a long COPY. With just one big table, the
     # other worker can finish its transaction while we are sampling the PIDs.
     session.query("CREATE TABLE big_second AS TABLE big")
-    plain = subprocess.Popen([f"{home}/pg_dump", url], stdout=subprocess.PIPE, env=settings)
-    parallel = subprocess.Popen([f"{home}/pg_dump", "-j", "2", "-Fd", "-f", f"{home}/dump", url], env=settings)
+    plain = subprocess.Popen([f"{home}/pg_dump", target], stdout=subprocess.PIPE, env=settings)
+    parallel = subprocess.Popen([f"{home}/pg_dump", "-j", "2", "-Fd", "-f", f"{home}/dump", target], env=settings)
     # The plain dump is blocked on its unread pipe. Stop both other clients mid-COPY.
     dumps = "SELECT pid FROM pg_stat_activity WHERE application_name = 'pg_dump' AND backend_xmin IS NOT NULL"
     until = time.monotonic() + 30
