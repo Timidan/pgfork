@@ -444,8 +444,13 @@ impl Daemon {
             };
             let file =
                 SecretFile::new(PASSWORD_FILE, client.store(&secret).secret("password")).mode(0o400).user("postgres");
-            let create =
-                self.cold(&meta, size, &boot.id, &net.id).env("POSTGRES_PASSWORD_FILE", PASSWORD_FILE).file(file);
+            // Keep WAL preallocation, but limit how much a writer must zero at
+            // rollover on a copy-on-write disk. Only initdb sets the file size.
+            let create = self
+                .cold(&meta, size, &boot.id, &net.id)
+                .env("POSTGRES_PASSWORD_FILE", PASSWORD_FILE)
+                .env("POSTGRES_INITDB_ARGS", "--wal-segsize=2")
+                .file(file);
             let create = match &worker {
                 Some(worker) => create.on(worker),
                 None => create,
@@ -486,9 +491,7 @@ impl Daemon {
             .create_oci(boot, size)
             .name(&meta.branch)
             .tag(TAG)
-            // On a copy-on-write disk, zeroing a whole new WAL segment stalls
-            // every writer at rollover. Keep normal synchronous WAL flushes.
-            .args(["postgres", "-c", &shared_buffers, "-c", &max_connections, "-c", "wal_init_zero=off"])
+            .args(["postgres", "-c", &shared_buffers, "-c", &max_connections])
             .net(Net::new(NET, net).egress(Egress::Nothing));
         meta.labels().into_iter().fold(create, |create, (key, value)| create.label(key, value))
     }
