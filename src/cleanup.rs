@@ -38,8 +38,7 @@ begin
     end if;
     perform pg_sleep(0.01);
   end loop;
-  raise exception 'sessions were still there after 5 seconds: %', (
-    select string_agg(pid || ' ' || left(query, 60), '; ') from pg_stat_activity where pid = any (others));
+  raise exception 'sessions were still there after 5 seconds, PIDs: %', others;
 end $$;
 "
     )

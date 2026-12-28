@@ -249,7 +249,7 @@ impl Branch {
         if *self.gate.read().await {
             return Ok(None);
         }
-        if let Some(why) = self.no_room().await? {
+        if let Some(why) = self.no_room(&self.machine().await?).await? {
             return Ok(Some(why));
         }
         // The user's own sleep needs only a moment of silence, and tries for 2 s to find one.
@@ -320,8 +320,16 @@ impl Branch {
         Ok((!self.quiet(silence)).then(|| "clients are active".into()))
     }
 
+    async fn machine(&self) -> Result<Machine> {
+        within("reading the machine", 5, self.client.machine(&self.id).get()).await
+    }
+
+    pub async fn pool_full(&self) -> Result<Option<String>> {
+        vm::pool_full(&self.client, self.size.memory, self.machine().await?.on.as_ref()).await
+    }
+
     /// Why the branch can take no snapshot and not sleep now. At either limit Virtax gives no error, it only waits.
-    pub async fn no_room(&self) -> Result<Option<String>> {
+    pub async fn no_room(&self, machine: &Machine) -> Result<Option<String>> {
         if let Some(layers) = vm::layers(&self.id).await? {
             if layers.count >= MOST_LAYERS {
                 return Ok(Some(format!(
@@ -343,7 +351,7 @@ impl Branch {
                 )));
             }
         }
-        vm::pool_full(&self.client, self.size.memory).await
+        vm::pool_full(&self.client, self.size.memory, machine.on.as_ref()).await
     }
 
     fn history_name(&self) -> String {
@@ -374,7 +382,7 @@ impl Branch {
         if *self.gate.read().await || self.meta.lock().unwrap().history == 0 {
             return Ok(());
         }
-        if let Some(why) = vm::pool_full(&self.client, self.size.memory).await? {
+        if let Some(why) = self.pool_full().await? {
             bail!("{why}");
         }
         let of = (HISTORY_OF, self.id.to_string());
@@ -400,7 +408,7 @@ impl Branch {
 
     /// The newest copy in the history that was at least `at` old when the user asked.
     pub async fn copy_at(&self, at: Duration, asked: Instant) -> Result<Disk> {
-        if let Some(why) = vm::pool_full(&self.client, self.size.memory).await? {
+        if let Some(why) = vm::pool_full(&self.client, self.size.memory, None).await? {
             bail!("{why}");
         }
         let copies = self.history().await?;
@@ -427,11 +435,12 @@ impl Branch {
     /// A snapshot once all of it is in the pool, and the pause duration when measured locally.
     pub async fn snapshot(&self, measure_pause: bool) -> Result<(Point, Option<Duration>)> {
         let _ops = self.ops.lock().await;
-        if let Some(why) = self.no_room().await? {
+        let current = self.machine().await?;
+        if let Some(why) = self.no_room(&current).await? {
             bail!("{why}");
         }
         let (name, machine) = (format!("pgfork-{}", self.name()), self.client.machine(&self.id));
-        let wanted = within("reading the machine", 5, machine.get()).await?.wanted;
+        let wanted = current.wanted;
         if wanted == Phase::Stopped {
             return Err(self.stopped());
         }

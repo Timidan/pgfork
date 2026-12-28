@@ -35,9 +35,9 @@ def dumps():
     """Dumps the database again and again, and compares each with an undisturbed dump of the same moment."""
     home = pg_dump()
 
-    def dump(*more):
+    def dump(label, *more):
         # The log grows while nobody writes to the other tables.
-        target, env = libpq(url, LD_LIBRARY_PATH=home)
+        target, env = libpq(url, LD_LIBRARY_PATH=home, PGAPPNAME=label)
         words = [f"{home}/pg_dump", "--restrict-key=x", "--exclude-table=log", *more, target]
         return subprocess.Popen(words, stdout=subprocess.PIPE, env=env)
 
@@ -53,20 +53,24 @@ def dumps():
     while not over.is_set():
         other = Pg(url)
         with changer.quiet:
-            moved = dump()
-            while not (pid := other.value("""SELECT min(a.pid) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
-                                             WHERE application_name = 'pg_dump' AND relation = 't'::regclass""")):
+            # An earlier dump can still hold this lock. Only our own dump fixes the comparison snapshot.
+            label = f"pgfork_dump_{answers['pg_dump']}"
+            moved = dump(label)
+            while not (pid := other.value(f"""SELECT min(a.pid) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                                              WHERE application_name = '{label}' AND l.granted AND relation = 't'::regclass""")):
+                if moved.poll() is not None:
+                    raise RuntimeError("pg_dump ended before locking the test table")
                 time.sleep(0.01)
             reports[pid] = ("pg_dump", answers["pg_dump"])
             other.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
             other.query("SELECT FROM t LIMIT 1")
         got = read(moved, 3e6)
         # Only now, because a dump doesn't move while anybody shares a view of the data.
-        want = read(dump("--snapshot", other.value("SELECT pg_export_snapshot()")))
+        want = read(dump("pgfork_reference", "--snapshot", other.value("SELECT pg_export_snapshot()")))
         other.sock.close()
         answers["pg_dump"] += 1
         if got != want or got[0] or got[2] < 20_000_000:
-            problems.append(f"pg_dump: ended with {got[0]}, {got[2]} bytes; the undisturbed one: {want[0]}, {want[2]} bytes")
+            problems.append(f"pg_dump pid {pid}: ended with {got[0]}, {got[2]} bytes; the undisturbed one: {want[0]}, {want[2]} bytes")
 
 
 def guarded(work, *words):
@@ -139,7 +143,7 @@ try:
     stills.sort()
     print("PASS" if not problems else "FAIL",
           f"{sum(moved.values())} reports moved in {moves} moves: {listed(moved)}")
-    print(f"     {sum(answers.values())} answers, each complete and of one moment: {listed(answers)}")
+    print(f"     {sum(answers.values())} answers checked: {listed(answers)}")
     print(f"     {writes} next writes and {changes} changes by others, each once on the live database")
     if waits:
         print(f"     clients waited {waits[len(waits) // 2]:.1f} s in the middle case, {waits[-1]:.1f} s at most")

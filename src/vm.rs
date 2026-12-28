@@ -316,12 +316,32 @@ pub async fn taken(id: &MachineId, before: &Layers) -> Result<()> {
     bail!("Virtax did not take the snapshot within 20 s")
 }
 
-/// Room in the storage pool above its reserve.
-pub async fn pool_room(client: &Client) -> Result<u64> {
+// Virtax keeps 5% (at least 64 GiB, at most a quarter) of the space this worker
+// can allocate. Accounting in bytes rounds the fractional segment towards safety.
+fn worker_room(capacity: u64, used: u64) -> u64 {
+    let kept = (capacity / 20).max(64 << 30).min(capacity / 4);
+    capacity.saturating_sub(kept).saturating_sub(used)
+}
+
+/// Room above both reserves. Space already handed to a peer cannot fund this worker's next write.
+pub async fn pool_room(client: &Client, worker: Option<&NodeName>) -> Result<u64> {
     let pool = within("reading the pool", 10, client.pool()).await?;
     let size: u64 = pool.volumes.iter().map(|volume| volume.size.get()).sum();
     let used: u64 = pool.volumes.iter().map(|volume| volume.used.get()).sum();
-    Ok(size.saturating_sub(pool.reserve.get()).saturating_sub(used))
+    let room = size.saturating_sub(pool.reserve.get()).saturating_sub(used);
+    let Some(worker) = worker else { return Ok(room) };
+    let mut capacity = 0;
+    let mut local_used = 0;
+    for volume in &pool.volumes {
+        capacity += volume.size.get().saturating_sub(volume.handed.get());
+        for share in &volume.by {
+            if &share.node == worker {
+                capacity += share.handed.get();
+                local_used += share.used.get();
+            }
+        }
+    }
+    Ok(room.min(worker_room(capacity, local_used)))
 }
 
 pub fn gib(bytes: u64) -> String {
@@ -330,11 +350,12 @@ pub fn gib(bytes: u64) -> String {
 
 /// Why there is too little of the pool left to use more of it, if there is. A sleep can save the VM's whole memory, and
 /// at the reserve Virtax gives disks no more space: Postgres then hangs on its next write.
-pub async fn pool_full(client: &Client, memory: Bytes) -> Result<Option<String>> {
-    let (room, needed) = (pool_room(client).await?, memory.get() + (1 << 30));
+pub async fn pool_full(client: &Client, memory: Bytes, worker: Option<&NodeName>) -> Result<Option<String>> {
+    let (room, needed) = (pool_room(client, worker).await?, memory.get().saturating_add(1 << 30));
     Ok((room < needed).then(|| {
         format!(
-            "the storage pool has {} of room left, and pgfork stops at {}. Delete branches to free some",
+            "the storage pool{} has {} above reserve, and pgfork stops at {}. Delete unused branches to free space",
+            worker.map_or_else(String::new, |node| format!(" on {node}")),
             gib(room),
             gib(needed)
         )
@@ -363,7 +384,13 @@ pub async fn copy_workers(client: &Client, id: &MachineId, memory: Bytes) -> Res
             Some((&worker.name, if eligible { free() } else { None }))
         })
         .collect();
-    Ok((home.clone(), destination(home, &workers, memory)?))
+    let target = destination(home, &workers, memory)?;
+    if &target != home
+        && let Some(why) = pool_full(client, memory, Some(&target)).await?
+    {
+        bail!("{why}");
+    }
+    Ok((home.clone(), target))
 }
 
 fn destination(home: &NodeName, workers: &[(&NodeName, Option<u64>)], memory: Bytes) -> Result<NodeName> {
@@ -381,6 +408,19 @@ fn destination(home: &NodeName, workers: &[(&NodeName, Option<u64>)], memory: By
         bail!("a copy needs {memory} of free memory, and {worker} has {}", gib(free));
     }
     Ok(worker.clone())
+}
+
+/// An unpinned create or fork learns where its disk will grow only after placement.
+pub async fn check_placement(client: &Client, machine: &Machine, target: Option<&NodeName>) -> Result<()> {
+    let worker = running_on(machine).context("the new machine has no stable running worker")?;
+    if let Some(target) = target {
+        if worker != target {
+            bail!("{} did not start on {target}", machine.name);
+        }
+    } else if let Some(why) = pool_full(client, machine.shape.memory, Some(worker)).await? {
+        bail!("{why}");
+    }
+    Ok(())
 }
 
 pub fn running_on(machine: &Machine) -> Option<&NodeName> {
@@ -533,6 +573,13 @@ pub async fn destroy(client: &Client, machine: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_writes_stop_at_the_workers_own_reserve() {
+        // 63 free 64 MiB segments on a 16 GiB worker, with 65.7 GiB free cluster-wide.
+        assert_eq!(worker_room(16 << 30, 193 << 26), 0);
+        assert_eq!(worker_room(64 << 30, 36 << 26), 48 * (1 << 30) - (36 << 26));
+    }
 
     #[test]
     fn the_roomiest_other_worker_or_home_only_when_alone() {

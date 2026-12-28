@@ -375,7 +375,9 @@ impl Daemon {
             Request::List { json } => self.list(json).await,
             Request::History { name, every } => {
                 let branch = self.branch(&name)?;
-                if let (1.., Some(why)) = (every, vm::pool_full(&self.client, branch.size.memory).await?) {
+                if every > 0
+                    && let Some(why) = branch.pool_full().await?
+                {
                     bail!("{why}");
                 }
                 // Told first, so that the copy being made now is the last one.
@@ -438,7 +440,7 @@ impl Daemon {
         password: Option<String>,
     ) -> Result<String> {
         let (client, memory) = (&self.client, size.memory);
-        if let Some(why) = vm::pool_full(client, memory).await? {
+        if let Some(why) = vm::pool_full(client, memory, worker.as_ref()).await? {
             bail!("{why}");
         }
         let (listener, port) = self.bind().await?;
@@ -501,9 +503,7 @@ impl Daemon {
                 None => create,
             };
             let machine = vm::started(name, memory, PATIENCE, || create.clone().wait()).await?;
-            if worker.is_some() && vm::running_on(&machine) != worker.as_ref() {
-                bail!("{name} did not start on the requested worker");
-            }
+            vm::check_placement(client, &machine, worker.as_ref()).await?;
             // On its first start the image runs a server on a local socket only; the port opens when it is done.
             drop(vm::connect(vm::address(&machine)?, Duration::from_secs(180)).await?);
             // Postgres opens its port a moment before it lets clients in.
@@ -702,11 +702,7 @@ impl Daemon {
                 Source::Copy(_) => self.cold(meta, size, &boot.id, &net.id).wait(),
             };
             let machine = vm::started(name, size.memory, patience, start).await?;
-            if let Some(worker) = target
-                && vm::running_on(&machine) != Some(worker)
-            {
-                bail!("{name} did not start on {worker}");
-            }
+            vm::check_placement(client, &machine, target).await?;
             // Only branches serve regular clients over direct TCP. A report copy needs no routable guest address.
             if meta.port != 0 {
                 vm::address(&machine)?;
@@ -766,8 +762,10 @@ impl Daemon {
             let machine = within("reading the machine", 10, self.client.machine(&branch.id).get()).await.ok();
             // Why its history has a gap, or else why it could not be forked or put to sleep now.
             let mut note = branch.note.lock().unwrap().clone();
-            if note.is_none() {
-                note = branch.no_room().await.ok().flatten();
+            if note.is_none()
+                && let Some(current) = &machine
+            {
+                note = branch.no_room(current).await.ok().flatten();
             }
             let state = match (branch.ops.try_lock(), branch.gate.try_read().map(|gate| *gate)) {
                 _ if machine.as_ref().is_some_and(|machine| machine.phase == Phase::Stopped) => "stopped",
@@ -814,7 +812,7 @@ impl Daemon {
                 rows.push(serde_json::json!({ "name": name, "state": "not open" }));
             }
         }
-        let room = vm::pool_room(&self.client).await?;
+        let room = vm::pool_room(&self.client, None).await?;
         if json {
             return Ok(serde_json::to_string_pretty(&serde_json::json!({ "branches": rows, "room": room }))?);
         }
