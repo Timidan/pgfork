@@ -28,7 +28,7 @@ use virtax::{
 use crate::branch::{Branch, age};
 use crate::proxy::{self, Place};
 use crate::vm::{self, COPIED, HISTORY_OF, Meta, TAG, within};
-use crate::{Reply, Request, cleanup, guard, moving};
+use crate::{Reply, Request, cleanup, guard, merge, moving};
 
 const PASSWORD_FILE: &str = "/run/secrets/postgres-password";
 /// Virtax takes ports below this and from 30000 on the server.
@@ -180,7 +180,7 @@ impl Daemon {
         self.branches.lock().unwrap().values().flatten().cloned().collect()
     }
 
-    fn branch(&self, name: &str) -> Result<Arc<Branch>> {
+    pub fn branch(&self, name: &str) -> Result<Arc<Branch>> {
         match self.branches.lock().unwrap().get(name) {
             Some(Some(branch)) => Ok(branch.clone()),
             Some(None) => bail!(
@@ -397,8 +397,11 @@ impl Daemon {
                 moving::run(self, &self.branch(&name)?, &pids, older_than, None).await
             }
             Request::Migrate { name, ddl, lock_timeout, timeout } => {
-                guard::migrate(self, &self.branch(&name)?, &ddl, lock_timeout, timeout).await
+                let branch = self.branch(&name)?;
+                let mut record = branch.schema.write().await;
+                merge::migrate(self, &branch, &mut record, &ddl, lock_timeout, timeout).await
             }
+            Request::Merge { name } => merge::run(self, &self.branch(&name)?).await,
             Request::Watch { name, lock_wait, dead_tuples, xmin_age } => {
                 guard::poll(self, &self.branch(&name)?, lock_wait, dead_tuples, xmin_age).await
             }
@@ -576,6 +579,11 @@ impl Daemon {
         }
         let (source, how) = match at {
             None => {
+                // A live fork must not capture the middle of a multi-statement merge.
+                let _schema = parent
+                    .schema
+                    .try_read()
+                    .map_err(|_| anyhow!("a schema change is in progress on {}", parent.name()))?;
                 let (point, _) = parent.snapshot(true).await?;
                 (Source::Snapshot(point), format!("snapshot {:.2} s", began.elapsed().as_secs_f64()))
             }
@@ -623,6 +631,19 @@ impl Daemon {
         (listener, port): (TcpListener, u16),
         idle: Option<u64>,
     ) -> Result<(String, Option<String>)> {
+        let (_, branch, warning) = self.clean_fork(parent, source, name, port, idle).await?;
+        self.open(branch, listener);
+        Ok((self.url(port, ""), warning))
+    }
+
+    pub async fn clean_fork(
+        &self,
+        parent: &Branch,
+        source: &Source,
+        name: &str,
+        port: u16,
+        idle: Option<u64>,
+    ) -> Result<(Machine, Arc<Branch>, Option<String>)> {
         let client = &self.client;
         let inherited = parent.meta.lock().unwrap().clone();
         let meta = Meta {
@@ -642,15 +663,17 @@ impl Daemon {
             }
             let warning = cleanup::clean(client, &machine.id).await?;
             let branch = Branch::new(client.clone(), &machine, meta)?;
-            branch.set_meta(|meta| meta.ready = true).await?;
+            // A rehearsal has no listener and stays unfinished for recovery after a crash.
+            if port != 0 {
+                let record = merge::Record::new(parent, &branch).await?;
+                *branch.schema.write().await = Some(record);
+                branch.set_meta(|meta| meta.ready = true).await?;
+            }
             anyhow::Ok((branch, warning))
         }
         .await;
         match made {
-            Ok((branch, warning)) => {
-                self.open(branch, listener);
-                Ok((self.url(port, ""), warning))
-            }
+            Ok((branch, warning)) => Ok((machine, branch, warning)),
             Err(error) => {
                 vm::left_behind(vm::destroy(client, &machine).await);
                 Err(error)
@@ -725,6 +748,7 @@ impl Daemon {
             }
         }
         let branch = self.branch(name)?;
+        let _schema = branch.schema.write().await;
         // Waits for a move, then for a snapshot, a sleep or a wake in progress. Its copies go first: the password's store
         // goes with the last VM.
         let _moving = branch.moving.lock().await;

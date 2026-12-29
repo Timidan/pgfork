@@ -6,6 +6,7 @@ mod branch;
 mod cleanup;
 mod daemon;
 mod guard;
+mod merge;
 mod moving;
 mod proxy;
 mod vm;
@@ -114,6 +115,8 @@ pub enum Request {
         #[arg(long, default_value = "60s", value_parser = duration_ms)]
         timeout: u64,
     },
+    /// Rehearse this branch's recorded table changes, then apply them to its parent without copying rows
+    Merge { name: String },
     /// Watch for lock waits and reports holding back vacuum until interrupted
     Watch {
         name: String,

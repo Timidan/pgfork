@@ -1,5 +1,6 @@
 //! One branch: its two locks, and everything that happens under them.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -14,6 +15,7 @@ use tokio::time::{sleep, timeout};
 use virtax::{Arrival, Client, Disk, DiskId, Machine, MachineId, Phase, Point, Size};
 
 use crate::cleanup::{LIMIT, end_sessions};
+use crate::merge::Record;
 use crate::moving::Copy;
 use crate::proxy::Session;
 use crate::vm::{self, COPIED, HISTORY_OF, LAYER_LIMIT, Meta, TAG, within};
@@ -31,6 +33,8 @@ pub struct Branch {
     pub size: Size,
     pub made: Option<SystemTime>,
     pub meta: StdMutex<Meta>,
+    /// Serializes schema changes, deletion and writes to the VM's labels. Taken before moving and ops.
+    pub schema: RwLock<Option<Record>>,
     /// One at a time: snapshot, sleep, wake and delete. Taken before `gate`, never while holding it shared.
     pub ops: Mutex<()>,
     /// Client writes hold it shared; a sleep or a wake holds it alone. The value says whether the VM sleeps.
@@ -80,6 +84,7 @@ impl Branch {
             size: Size::new(machine.shape.cpus, machine.shape.memory),
             made: machine.made,
             meta: StdMutex::new(meta),
+            schema: RwLock::new(Record::load(&machine.labels)?),
             ops: Mutex::new(()),
             gate: RwLock::new([machine.phase, machine.wanted].contains(&Phase::Hibernated)),
             wakes: AtomicU64::new(0),
@@ -424,11 +429,21 @@ impl Branch {
     }
 
     pub async fn set_meta(&self, change: impl FnOnce(&mut Meta)) -> Result<()> {
+        let record = self.schema.write().await;
         let mut meta = self.meta.lock().unwrap().clone();
         change(&mut meta);
-        let update = self.client.machine(&self.id).update().labels(meta.labels());
-        within("saving the branch's labels", 10, update).await?;
+        self.save(&meta, record.as_ref()).await?;
         *self.meta.lock().unwrap() = meta;
+        Ok(())
+    }
+
+    pub async fn save(&self, meta: &Meta, record: Option<&Record>) -> Result<()> {
+        let mut labels: BTreeMap<String, String> = meta.labels().map(|(k, v)| (k.into(), v)).into();
+        if let Some(record) = record {
+            record.labels(&mut labels)?;
+        }
+        let update = self.client.machine(&self.id).update().labels(labels);
+        within("saving the branch's labels", 10, update).await?;
         Ok(())
     }
 

@@ -42,7 +42,7 @@ pub struct Meta {
 }
 
 impl Meta {
-    /// update() replaces every label, so this is always the full set.
+    /// The common labels, before adding a fork's migration record.
     pub fn labels(&self) -> [(&'static str, String); 7] {
         [
             ("pgfork.branch", self.branch.clone()),
@@ -216,6 +216,21 @@ pub fn typed(input: &[u8]) -> impl Stream<Item = Typed> + Send + 'static {
     tokio_stream::iter(pieces)
 }
 
+pub async fn fingerprint(client: &Client, id: &MachineId) -> Result<String> {
+    let dump = r"pg_dump --schema-only postgres | sed -E '/^\\(un)?restrict [[:alnum:]]+$/d' | sha256sum";
+    let command = ["bash", "-o", "pipefail", "-c", dump];
+    exec(client, id, &command, "postgres", "", 60).await.context("reading the schema")
+}
+
+#[derive(Debug)]
+pub struct Unconfirmed(pub &'static str);
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 /// Runs a command inside the VM and returns its output. Only an exit code of 0 in the last message is success.
 async fn exec(client: &Client, id: &MachineId, command: &[&str], user: &str, input: &str, secs: u64) -> Result<String> {
     let (program, began) = (command[0], Instant::now());
@@ -235,17 +250,24 @@ async fn exec(client: &Client, id: &MachineId, command: &[&str], user: &str, inp
         }
         Ok((output, errors, ended))
     };
-    let (output, errors, ended) = within(&format!("running {program} in the VM"), secs + 5, run).await?;
+    let (output, errors, ended) = within(&format!("running {program} in the VM"), secs + 5, run)
+        .await
+        .context(Unconfirmed("the VM did not confirm the outcome"))?;
     let errors = String::from_utf8_lossy(&errors);
-    match ended {
-        Some(Ended::Code(0)) => Ok(String::from_utf8_lossy(&output).trim().to_owned()),
-        Some(Ended::Code(code)) => bail!("{program} in the VM exited with code {code}: {}", errors.trim()),
+    let error = match &ended {
+        Some(Ended::Code(0)) => return Ok(String::from_utf8_lossy(&output).trim().to_owned()),
+        Some(Ended::Code(code)) => anyhow!("{program} in the VM exited with code {code}: {}", errors.trim()),
         Some(Ended::Signal(_)) if began.elapsed().as_secs() >= secs => {
-            bail!("{program} in the VM took longer than {secs} s")
+            anyhow!("{program} in the VM took longer than {secs} s")
         }
-        Some(Ended::Signal(signal)) => bail!("{program} in the VM was ended by {signal}: {}", errors.trim()),
-        None => bail!("{program} in the VM ended without an exit code: {}", errors.trim()),
+        Some(Ended::Signal(signal)) => anyhow!("{program} in the VM was ended by {signal}: {}", errors.trim()),
+        None => anyhow!("{program} in the VM ended without an exit code: {}", errors.trim()),
+    };
+    // ON_ERROR_STOP exits 3 on a SQL error. Losing psql itself cannot establish a rollback.
+    if program == "psql" && !(ended == Some(Ended::Code(3)) && output.is_empty()) {
+        return Err(error.context(Unconfirmed("the VM did not confirm the outcome")));
     }
+    Err(error)
 }
 
 /// A VM's memory layers, as the worker records them.

@@ -149,6 +149,25 @@ pgfork list --json
 
 By default, `watch` considers vacuum relief when a table has at least 10,000 estimated dead tuples and the oldest snapshot belongs to a transaction at least 30 seconds old. In the [vacuum test](proofs/vacuum.py) with lower thresholds, PostgreSQL 19 reclaimed all 5,000 deleted rows while the moved report still saw 5,000. Its next query saw zero on the same backend.
 
+### Merge a branch’s schema changes
+
+```bash
+pgfork fork main pr-1
+pgfork migrate pr-1 'ALTER TABLE orders RENAME COLUMN old_total TO total_cents'
+pgfork migrate pr-1 'ALTER TABLE orders ADD COLUMN currency text'
+pgfork merge pr-1
+```
+
+`pr-1` is a separate database with the parent’s data to test against. [`merge`](src/merge.rs) sends only its schema changes back. Rows stay on their own branches.
+
+- pgfork first tries the recorded statements on a fresh fork of the parent. If one fails there, the parent stays unchanged.
+- It then deletes that fork and runs each statement on the parent through `migrate`, so eligible reports finish on a copy.
+- Use `migrate` for every schema change on a branch. If the schema changed any other way, `merge` refuses.
+- Each statement commits separately. If one times out, run `merge` again to try and apply the remaining ones. If the outcome of a statement is unknown, for example after a crash, pgfork refuses to run it again.
+- The history is stored in the VM’s labels, up to 14,000 bytes of SQL and metadata. Keep secrets out of the SQL.
+
+The [merge test](proofs/merge.py) renames a column and adds another on a branch, then merges both while a client exports the old column from the parent. It runs its own daemon, so stop `pgfork serve` first.
+
 ### TLS
 
 `pgfork serve --tls-cert chain.pem --tls-key key.pem` requires TLS 1.3 for client logins. Use a certificate covering the address in the generated URL and set `PGSSLROOTCERT` to the issuing CA. TLS ends at pgfork, so keep its plaintext connection to PostgreSQL on a trusted private network. With the listener flags omitted, native PostgreSQL TLS sessions pass through and stay on their original backend.
