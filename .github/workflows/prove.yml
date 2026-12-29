@@ -53,17 +53,17 @@ jobs:
           df -h /var/lib
           test "$(df -B1 --output=avail /var/lib | tail -1)" -ge $((32 * 1024**3))
 
-      - name: Install Virtax 0.1.22 on this runner
+      - name: Install Virtax 0.1.25 on this runner
         timeout-minutes: 12
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          base=https://storage.googleapis.com/virtax-releases/releases/0.1.22
+          base=https://storage.googleapis.com/virtax-releases/releases/0.1.25
           curl -fsSL --retry 3 "$base/virtax-install-linux-x86_64" -o virtax-install
           curl -fsSL --retry 3 "$base/vx-linux-x86_64.tar.gz" -o vx.tar.gz
           sha256sum --check <<'SUMS'
-          b522dc227a994d3ce6b043f8f14e9a197583a67eb608d65f394543b3c75107c3  virtax-install
-          f1010c37c662b58f10f1ae00e3d026e8222ef6c8dff93525c416488fbd1cc272  vx.tar.gz
+          6f7b296535f7be5532ef36ec6c1cd4a7548fe6c234a964a369e7cb3bdd01fba4  virtax-install
+          b4ef6de687b9ef43fd5be8166d1b77f4efc59cdcb96f19af5be98f923cb58b11  vx.tar.gz
           SUMS
           chmod +x virtax-install
           tar -xzf vx.tar.gz vx
@@ -91,7 +91,7 @@ jobs:
           read -r nic addr < <(ip -j -4 route get 1.1.1.1 | jq -r '.[0] | "\(.dev) \(.prefsrc)"')
           cat > cluster.toml <<EOF
           [release]
-          version = "0.1.22"
+          version = "0.1.25"
           [cluster]
           ssh = "pgfork-local"
           at = "$addr"
