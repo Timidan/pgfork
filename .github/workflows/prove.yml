@@ -158,6 +158,7 @@ jobs:
           limit=2m proof cut.py copy_killed
           proof stay.py 100
           proof migrate.py
+          if [[ "$STRESS" != true ]]; then proof changes.py; fi
           for version in 16 17 18; do proof migrate.py --postgres "$version" --rename-only; done
           proof vacuum.py
           proof sessions.py

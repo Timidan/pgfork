@@ -8,7 +8,7 @@ pgfork migrate main 'ALTER TABLE orders RENAME COLUMN old_total TO total_cents'
 
 A long `COPY` holds a read lock on `orders`. The rename needs an exclusive lock. Once it queues, even new writes can get stuck behind it.
 
-pgfork moves the running export into a temporary [Virtax](https://github.com/boxd-sh/virtax) microVM. The original database releases the lock and commits the rename. The client sees a pause of about a second, gets the rest of its rows over the same connection, then sends its next statement to its original PostgreSQL backend.
+`pgfork migrate` applies the rename on the original database. A temporary [Virtax](https://github.com/boxd-sh/virtax) copy finishes the client’s running export on the old schema. The client stays connected through a brief pause. The next query on that connection runs on the original database and sees the new schema.
 
 Here’s what [the migration test](proofs/migrate.py) printed on PostgreSQL 19 and one Virtax worker, in [this public run](https://github.com/Timidan/pgfork/actions/runs/52465541382).
 
@@ -56,6 +56,8 @@ The script creates and removes a test branch, downloading the PostgreSQL image o
 - All 20,000 rows and the end of the stream match the expected bytes.
 - The same client inserts `42` using the new name. Its backend PID matches the one before the move, and a second connection reads the row on the source.
 
+On PostgreSQL 19, [a second proof](proofs/changes.py) tests `DROP COLUMN`, `ADD COLUMN`, `ALTER COLUMN … TYPE bigint` and `SET NOT NULL` during a running export.
+
 The default export runs for about 10 seconds. `--long-report` spreads the same rows over 30 seconds so there’s time to transfer a snapshot. If the export finishes on the source first, the rename can still commit, but the proof fails because it requires an active copy. Omit `--rename-only` to compare waiting, cancelling and rerunning, moving by hand, and migrating automatically.
 
 On a two-worker cluster, `--worker` places the original and `--target` **checks** the destination pgfork chose. Substitute your worker names below.
@@ -84,7 +86,7 @@ PostgreSQL 19 on one worker with a 10-second export, each method once, in [one p
 | Queue the rename, then run `pgfork move` | 2.013 s | 2.045 s | Yes |
 | `pgfork migrate` | 1.492 s | 0.087 s | Yes |
 
-`pgfork migrate` leaves the lock queue open for writes while it prepares the copy. The writer completed 101 updates during the command.
+`pgfork migrate` leaves the lock queue open for writes while it prepares the copy. The writer completed 101 updates during the command. Across nine public runs on GitHub’s runners, the longest write gap with `pgfork migrate` was between 0.074 s and 0.243 s.
 
 ### PostgreSQL 16–19
 
@@ -190,7 +192,7 @@ pgfork history main 1m
 
 ## More checks
 
-The [GitHub Actions workflow](.github/workflows/prove.yml) is configured for pushes to `main` and manual runs. It sets up one Virtax worker on a fresh Ubuntu runner, then checks PostgreSQL 16–19 migrations, report moves, TLS 1.3, vacuum, sleep and fork cleanup. A normal run requests 30 randomized report moves. To run the release checks, select **Run workflow** and enable **stress**. That runs ten independent batches of 100 reports and kills the test daemon 20 times during moves. The two-worker check runs separately.
+The [GitHub Actions workflow](.github/workflows/prove.yml) is configured for pushes to `main` and manual runs. It sets up one Virtax worker on a fresh Ubuntu runner, then checks PostgreSQL 16–19 migrations, merges, report moves, TLS 1.3, vacuum, sleep and fork cleanup. A normal run requests 30 randomized report moves. To run the release checks, select **Run workflow** and enable **stress**. That runs ten independent batches of 100 reports and kills the test daemon 20 times during moves. The two-worker check runs separately.
 
 Run the [proofs](proofs/) one at a time on a disposable cluster. Use the default plaintext listener for the commands below. The full set needs Python 3, `psql` 18 or newer for the pipeline cases, `pgbench`, `vx` and the same Virtax environment as the daemon.
 
