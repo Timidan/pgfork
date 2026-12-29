@@ -10,7 +10,7 @@ A long `COPY` holds a read lock on `orders`. The rename needs an exclusive lock.
 
 `pgfork migrate` applies the rename on the original database. A temporary [Virtax](https://github.com/boxd-sh/virtax) copy finishes the client’s running export on the old schema. The client stays connected through a brief pause. The next query on that connection runs on the original database and sees the new schema.
 
-[Watch the migration and a merge, 84 seconds](https://youtu.be/ddvT9Kc_euk)
+[Watch a migration and a merge, with the real terminal, 2:13](https://youtu.be/TewStDN_Nlk)
 
 Here’s what [the migration test](proofs/migrate.py) printed on PostgreSQL 19 and one Virtax worker, in [this public run](https://github.com/Timidan/pgfork/actions/runs/52465541382).
 
@@ -129,9 +129,9 @@ The report can also move to another machine. On two Boxd machines with 16 vCPUs 
 
 ### If a connection breaks
 
-If the copy takes too long, the report stays on the source. On one worker that limit is 15 seconds after holding output. Across workers the copy has 15 seconds to start and 15 to catch up while the client keeps receiving rows, then 3 seconds once the output is held. A very fast export is paused earlier, for at most 3 seconds, because pgfork keeps at most 64 MiB of rows for the comparison. If the two answers differ in a single byte, nothing moves. That can happen to a parallel query without `ORDER BY`, whose rows may arrive in another order. If a report finishes during staging, `migrate` checks the original transaction again. A finished reader can leave the lock queue while another reader moves.
+If the copy takes too long, the report stays on the source. On one worker that limit is 15 seconds after holding output. Across workers the copy has 15 seconds to start while the client keeps receiving rows. A report that moves alone gets another 15 to catch up. Once the output is held, the limit is 3 seconds. A very fast export is paused earlier, for at most 3 seconds, because pgfork keeps at most 64 MiB of rows for the comparison. Across workers, if the two answers differ in a single byte, nothing moves. That can happen to a parallel query without `ORDER BY`, whose rows may arrive in another order. If a report finishes during staging, `migrate` checks the original transaction again. A finished reader can leave the lock queue while another reader moves.
 
-When the proxy can reach a local copy directly, the report can outlive a lost Virtax control connection. A PostgreSQL 19 test closed that control socket after the move. The report finished and the next query ran on the original backend. If the [copy itself dies](proofs/cut.py) or the report stream breaks after cancellation, the client loses its connection. pgfork never silently reruns the query.
+When the proxy can reach a local copy directly, the report can outlive a lost Virtax control connection. If the [copy itself dies](proofs/cut.py) or the report stream breaks after cancellation, the client loses its connection. pgfork never silently reruns the query.
 
 ## Choose when to move
 
@@ -166,7 +166,7 @@ pgfork merge pr-1
 
 - pgfork first tries the recorded statements on a fresh fork of the parent. If one fails there, the parent stays unchanged.
 - It then deletes that fork and runs each statement on the parent through `migrate`, so eligible reports finish on a copy.
-- Use `migrate` for every schema change on a branch. If the schema changed any other way, `merge` refuses.
+- Use `migrate` for every schema change on a branch. If the schema of its `postgres` database changed any other way, `merge` refuses.
 - Each statement commits separately. If one times out, run `merge` again to try and apply the remaining ones. If the outcome of a statement is unknown, for example after a crash, pgfork refuses to run it again.
 - The history is stored in the VM’s labels, up to 14,000 bytes of SQL and metadata. Keep secrets out of the SQL.
 
