@@ -482,13 +482,8 @@ impl Daemon {
             };
             let file =
                 SecretFile::new(PASSWORD_FILE, client.store(&secret).secret("password")).mode(0o400).user("postgres");
-            // Keep WAL preallocation, but limit how much a writer must zero at
-            // rollover on a copy-on-write disk. Only initdb sets the file size.
-            let create = self
-                .cold(&meta, size, &boot.id, &net.id)
-                .env("POSTGRES_PASSWORD_FILE", PASSWORD_FILE)
-                .env("POSTGRES_INITDB_ARGS", "--wal-segsize=2")
-                .file(file);
+            let create =
+                self.cold(&meta, size, &boot.id, &net.id).env("POSTGRES_PASSWORD_FILE", PASSWORD_FILE).file(file);
             // The entrypoint silently reuses an existing database and ignores the new password.
             // Only this copy, marked on its first boot, may restart with an initialized PGDATA.
             let create = if cached.is_some() {
