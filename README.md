@@ -8,19 +8,19 @@ pgfork migrate main 'ALTER TABLE orders RENAME COLUMN old_total TO total_cents'
 
 A long `COPY` holds a read lock on `orders`. The rename needs an exclusive lock. Once it queues, even new writes can get stuck behind it.
 
-pgfork moves the running export into a temporary [Virtax](https://github.com/boxd-sh/virtax) microVM. The original database releases the lock and commits the rename. The client sees a pause, gets the rest of its rows over the same connection, then sends its next statement to its original PostgreSQL backend.
+pgfork moves the running export into a temporary [Virtax](https://github.com/boxd-sh/virtax) microVM. The original database releases the lock and commits the rename. The client sees a pause of about a second, gets the rest of its rows over the same connection, then sends its next statement to its original PostgreSQL backend.
 
-Here’s what [the migration test](proofs/migrate.py) printed on PostgreSQL 19 with two Virtax workers and a 30-second export.
+Here’s what [the migration test](proofs/migrate.py) printed on PostgreSQL 19 and one Virtax worker, in [this public run](https://github.com/Timidan/pgfork/actions/runs/52465541382).
 
 ```text
 committed on proof-migrate
-worker-1 renamed old_total to total_cents, worker-2 still streaming at row 12357 of 20000
-PASS migrate 20000 byte-exact rows, next INSERT on original pid 76, DDL 18.396 s, 778 writes during DDL, max write gap 0.576 s, max report gap 2.524 s
+worker-0 renamed old_total to total_cents, worker-0 still streaming at row 3693 of 20000
+PASS migrate 20000 byte-exact rows, next INSERT on original pid 99, DDL 1.492 s, 101 writes during DDL, max write gap 0.087 s, max report gap 0.715 s
 ```
 
 ## What’s new
 
-All the pgfork code in this repository was written during the Virtax Holiday Hackathon, starting on 22 December 2026. It runs the official PostgreSQL 16–19 images on stock Virtax 0.1.22.
+All the pgfork code in this repository was written during the Virtax Holiday Hackathon, starting on 22 December 2026. It runs the official PostgreSQL 16–19 images on stock Virtax 0.1.25.
 
 pgfork moves **one statement in the middle of execution**. A Virtax snapshot includes the executor, its temporary files, the database snapshot it’s reading and even the bytes queued in its socket. pgfork uses that state to continue the report without rerunning the SQL. The client and its driver stay as they are.
 
@@ -30,7 +30,7 @@ The same binary makes warm database branches, hibernates them with open connecti
 
 Use an x86-64 Linux server with KVM, kernel 6.17 or newer, Rust 1.100, a C compiler with static linking support (`build-essential` on Ubuntu) and Python 3. One worker is enough. Leave room for both a database VM and a temporary copy, 1 GiB each by default, in addition to Virtax and the host.
 
-1. Follow the [one-server Virtax setup](https://docs.virtax.dev/setup/install/one-server). Set `version = "0.1.22"` under `[release]` in `cluster.toml` before installation.
+1. Follow the [one-server Virtax setup](https://docs.virtax.dev/setup/install/one-server). Set `version = "0.1.25"` under `[release]` in `cluster.toml` before installation.
 2. On the worker, set `VIRTAX_API` and `VIRTAX_API_KEY` as in the setup guide. The installer writes the key to `.virtax-state/api-key` next to `cluster.toml`. Keep it private. Run one pgfork daemon per cluster where it can reach the VMs’ private PostgreSQL ports.
 3. Build and start the daemon.
 
@@ -71,40 +71,51 @@ To cache a base image before a two-worker run, use `vx disk from-image docker.io
 
 ## Measurements
 
-The 27 December 2026 tests ran on two Boxd machines, each with 16 vCPUs, 32 GiB of memory and Virtax 0.1.22. Worker 1 hosted the source database and shared storage. Worker 2 hosted the report copy and proxy. The writer waited 10 ms between updates and the export deliberately paused every 100 rows.
+The writer waits 10 ms between updates, and the export deliberately pauses after every 100 rows. The write gap is the longest interval between two acknowledged updates. These timings measure lock contention during a rename.
 
-### Four ways to rename the column on PostgreSQL 19
+### Four ways to rename the column
 
-Each method ran once on the same branch, in the order shown, with a 10-second export on build `0c18e9bd`. The write gap measures the longest interval between acknowledged updates.
+PostgreSQL 19 on one worker with a 10-second export, each method once, in [one public run](https://github.com/Timidan/pgfork/actions/runs/52465541382) on GitHub’s 4-core runner.
 
 | Method | Time to rename | Longest write gap | Kept the original export |
 |---|---:|---:|---|
-| Wait for the export | 9.509 s | 9.519 s | Yes |
-| Cancel and rerun | 0.005 s | 0.013 s | No, discarded 1,199 rows |
-| Queue the rename, then run `pgfork move` | 1.867 s | 1.883 s | Yes |
-| `pgfork migrate` | 2.148 s | 0.205 s | Yes |
+| Wait for the export | 9.481 s | 9.488 s | Yes |
+| Cancel and rerun | 0.002 s | 0.013 s | No, discarded 1,199 rows |
+| Queue the rename, then run `pgfork move` | 2.013 s | 2.045 s | Yes |
+| `pgfork migrate` | 1.492 s | 0.087 s | Yes |
 
-The automatic migration left the lock queue open for writes while pgfork prepared the copy. The writer completed 129 updates during the command.
+`pgfork migrate` leaves the lock queue open for writes while it prepares the copy. The writer completed 101 updates during the command.
 
 ### PostgreSQL 16–19
 
-The opening transcript and these four runs used build `ba161082`, a cached PostgreSQL image on each worker and `--long-report`. In every run the new column was visible while the export was still active on worker 2. All 20,000 rows matched on each version. The next insert always ran on the original backend.
+The same run repeated `pgfork migrate` on each version. All 20,000 rows matched every time, and the next insert always ran on the original backend.
 
 | PostgreSQL | Rows already read when the rename was verified | Time to rename | Updates during command | Longest write gap |
 |---|---:|---:|---:|---:|
-| 16.16 | 8,158 | 12.459 s | 423 | 0.505 s |
-| 17.12 | 7,676 | 11.909 s | 479 | 0.513 s |
-| 18.7 | 8,158 | 11.795 s | 530 | 0.285 s |
-| 19.0 | 12,357 | 18.396 s | 778 | 0.576 s |
+| 16.16 | 4,717 | 2.064 s | 160 | 0.158 s |
+| 17.12 | 4,717 | 2.185 s | 170 | 0.162 s |
+| 18.7 | 4,717 | 2.338 s | 181 | 0.187 s |
+| 19.0 | 3,693 | 1.492 s | 101 | 0.087 s |
 
-The writer completed 2,210 updates across the four migrations. These timings measure lock contention during a rename.
+### Across two workers
+
+The report can also move to another machine. On two Boxd machines with 16 vCPUs and 32 GiB of memory each, a 30-second export ran on worker 1 and finished on worker 2. That export already pauses for 0.9 s between batches when nothing moves. Waiting for it with PostgreSQL 19 instead stopped the writes for 28.426 s.
+
+| PostgreSQL | Time to rename | Updates during command | Longest write gap | Longest pause for the export |
+|---|---:|---:|---:|---:|
+| 16.16 | 7.052 s | 572 | 0.074 s | 0.979 s |
+| 17.12 | 11.423 s | 948 | 0.102 s | 0.956 s |
+| 18.7 | 5.286 s | 427 | 0.078 s | 0.956 s |
+| 19.0 | 2.957 s | 223 | 0.055 s | 0.940 s |
 
 ## How a move works
 
 1. [`migrate`](src/guard.rs) tries one `ALTER TABLE` in the `postgres` database. If the initial 50 ms lock wait expires, it rolls back that attempt, freeing the queue. For supported changes such as a column rename, it checks the table’s lock holders and matches each PID to a PostgreSQL virtual transaction ID. A different transaction on the same PID stays put.
-2. [pgfork](src/moving.rs) starts a small [helper](far-end.c) inside the VM. The helper uses its own queries to locate the active query text and execution state in this PostgreSQL build. Virtax takes a first snapshot while clients can still stream. On a multi-worker cluster pgfork chooses another eligible worker with enough free memory and requests a local copy of the snapshot there. On a single worker both VMs run side by side.
-3. The [proxy](src/proxy.rs) holds the selected report’s output. A second snapshot captures the changes since the first. A new VM starts from it on a private network with egress disabled. Its helper reconstructs the peer of the copied PostgreSQL socket. pgfork checks the request and response byte positions before switching the stream.
-4. Once the copy is ready, pgfork asks the original backend to cancel the report. The proxy waits for that run to end. It forwards any bytes still due from before the snapshot, skips duplicates from the copy and continues from the first missing byte. The rename can now acquire its lock and commit while the export continues.
+2. [pgfork](src/moving.rs) starts a small [helper](far-end.c) inside the VM. The helper uses its own queries to locate the active query text and execution state in this PostgreSQL build. Virtax takes a first snapshot while the report keeps streaming. On a multi-worker cluster pgfork chooses another eligible worker with enough free memory and fetches the snapshot there before anything else happens. On a single worker both VMs run side by side.
+3. A second snapshot captures the changes since the first. A new VM starts from it on a private network with egress disabled. Its helper reconstructs the peer of the copied PostgreSQL socket, and pgfork checks the request and response byte positions.
+   - On one worker the [proxy](src/proxy.rs) holds the report’s output from just before this snapshot until the switch.
+   - Across workers the client keeps receiving rows from the original. The copy runs ahead in its own VM, and pgfork compares its answer byte for byte with everything the original has sent since the snapshot. Only the last stretch is held. A `pg_dump` is held as on one worker.
+4. Once the copy is ready, pgfork asks the original backend to cancel the report. The proxy waits for that run to end. It forwards any bytes still due from before the snapshot, skips what the client already has and continues from the first missing byte. The rename can now acquire its lock and commit while the export continues.
 5. Before confirming success, pgfork checks that the copy’s transaction ID counter has not advanced and the report holds no locks. The next statement uses the original connection to PostgreSQL. pgfork deletes the temporary VM once its last report finishes.
 
 ### Which reports can move?
@@ -114,7 +125,7 @@ The writer completed 2,210 updates across the four migrations. These timings mea
 
 ### If a connection breaks
 
-If the copy takes too long to start, the report stays on the source. After holding output, pgfork allows 3 seconds to verify the copy across workers or 15 seconds on one worker. The first snapshot, staging and cancellation take additional time. If a report finishes during staging, `migrate` checks the original transaction again. A finished reader can leave the lock queue while another reader moves.
+If the copy takes too long, the report stays on the source. On one worker that limit is 15 seconds after holding output. Across workers the copy has 15 seconds to start and 15 to catch up while the client keeps receiving rows, then 3 seconds once the output is held. A very fast export is paused earlier, for at most 3 seconds, because pgfork keeps at most 64 MiB of rows for the comparison. If the two answers differ in a single byte, nothing moves. That can happen to a parallel query without `ORDER BY`, whose rows may arrive in another order. If a report finishes during staging, `migrate` checks the original transaction again. A finished reader can leave the lock queue while another reader moves.
 
 When the proxy can reach a local copy directly, the report can outlive a lost Virtax control connection. A PostgreSQL 19 test closed that control socket after the move. The report finished and the next query ran on the original backend. If the [copy itself dies](proofs/cut.py) or the report stream breaks after cancellation, the client loses its connection. pgfork never silently reruns the query.
 
