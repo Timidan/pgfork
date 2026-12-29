@@ -10,6 +10,8 @@ A long `COPY` holds a read lock on `orders`. The rename needs an exclusive lock.
 
 `pgfork migrate` applies the rename on the original database. A temporary [Virtax](https://github.com/boxd-sh/virtax) copy finishes the client’s running export on the old schema. The client stays connected through a brief pause. The next query on that connection runs on the original database and sees the new schema.
 
+[Watch the migration and a merge, 84 seconds](https://youtu.be/ddvT9Kc_euk)
+
 Here’s what [the migration test](proofs/migrate.py) printed on PostgreSQL 19 and one Virtax worker, in [this public run](https://github.com/Timidan/pgfork/actions/runs/52465541382).
 
 ```text
@@ -86,7 +88,7 @@ PostgreSQL 19 on one worker with a 10-second export, each method once, in [one p
 | Queue the rename, then run `pgfork move` | 2.013 s | 2.045 s | Yes |
 | `pgfork migrate` | 1.492 s | 0.087 s | Yes |
 
-`pgfork migrate` leaves the lock queue open for writes while it prepares the copy. The writer completed 101 updates during the command. Across nine public runs on GitHub’s runners, the longest write gap with `pgfork migrate` was between 0.074 s and 0.243 s.
+`pgfork migrate` leaves the lock queue open for writes while it prepares the copy. The writer completed 101 updates during the command. Across nine public runs on GitHub’s runners, the longest write gap with `pgfork migrate` on PostgreSQL 19 was between 0.074 s and 0.243 s.
 
 ### PostgreSQL 16–19
 
@@ -160,7 +162,7 @@ pgfork migrate pr-1 'ALTER TABLE orders ADD COLUMN currency text'
 pgfork merge pr-1
 ```
 
-`pr-1` is a separate database with the parent’s data to test against. [`merge`](src/merge.rs) sends only its schema changes back. Rows stay on their own branches.
+`pr-1` is a separate database with the parent’s data to test against. `fork` prints its URL without a password. Connect with the parent’s. [`merge`](src/merge.rs) sends only its schema changes back. Rows stay on their own branches.
 
 - pgfork first tries the recorded statements on a fresh fork of the parent. If one fails there, the parent stays unchanged.
 - It then deletes that fork and runs each statement on the parent through `migrate`, so eligible reports finish on a copy.
@@ -187,8 +189,6 @@ pgfork history main 1m
 - After five minutes of inactivity a branch can hibernate with sessions open. The proxy holds both ends of each connection. The next query wakes the VM with temp tables, prepared statements and open transactions intact. Restarting the daemon ends client connections.
 - `history` retains the last 60 disk copies. Once a copy is at least two minutes old, `pgfork fork main before --at 2m` starts a branch from it. PostgreSQL replays WAL on startup, so a historical branch starts cold.
 - Use `pgfork delete` with the names of branches you want to remove. Deleting a branch also removes its disk and history.
-
-[Earlier branching demo on YouTube, 2 min 44 s](https://youtu.be/Et6bYZYbgsY)
 
 ## More checks
 
