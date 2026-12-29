@@ -748,14 +748,17 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
         if let Some((reports, mut cut)) = order.cut {
             // Share one overlap budget across the move, even with many reports.
             let mut limit = MOST_KEPT / reports;
+            // A fast report fills its half while the copy starts. Pause it then, as without streaming.
+            let most = limit / 2;
             let mut allowed = None;
             let mut overlap = Vec::new();
             loop {
-                let room = allowed.map_or(REPLY, |n: usize| n.saturating_sub(overlap.len()).min(REPLY));
+                let room = allowed.unwrap_or(most).saturating_sub(overlap.len()).min(REPLY);
+                let bounded = allowed.is_some() || overlap.len() >= most;
                 tokio::select! {
                     biased;
                     _ = place.wait_for(|p| *p == Place::Production) => return Ok(()),
-                    _ = tokio::time::sleep_until((began + REMOTE_READY).into()), if allowed.is_some() => return Ok(()),
+                    _ = tokio::time::sleep_until((began + REMOTE_READY).into()), if bounded => return Ok(()),
                     msg = cut.recv() => match msg {
                         None => return Ok(()),
                         Some(Replay::Prefix(tx)) => {
@@ -768,7 +771,7 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
                         }
                         Some(Replay::Allow(n)) => allowed = Some(n.min(limit)),
                         Some(Replay::Cut(tx)) => {
-                            if allowed.is_none() {
+                            if !bounded {
                                 began = Instant::now();
                             }
                             if tx.send((began, overlap)).is_err() {
@@ -779,9 +782,7 @@ impl<W: AsyncWrite + Unpin> Down<'_, '_, W> {
                     },
                     read = self.forward(Some(room)), if room > 0 || !self.due.get_ref().is_empty() => {
                         let Some(n) = read? else {
-                            if allowed.is_some() {
-                                began = Instant::now();
-                            }
+                            began = Instant::now();
                             continue;
                         };
                         if n == 0 {
