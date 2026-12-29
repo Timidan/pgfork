@@ -6,7 +6,7 @@ from pg import PGFORK, Pg, branches, libpq, pgfork, urls
 
 NAME = "proof-move"
 ROWS = 4000
-WORK = "SELECT g, id, v, (SELECT sum(k) FROM generate_series(1, 900) k WHERE k <> id) FROM generate_series(1, 12) g, t"
+WORK = "SELECT g, id, v, (SELECT sum(k) FROM generate_series(1, 2700) k WHERE k <> id) FROM generate_series(1, 12) g, t"
 # As in long.py, make each scan depend on its sleep, so the planner cannot sleep once per row.
 CALM = """SELECT g, id, v FROM generate_series(1, 12) g, LATERAL (SELECT pg_sleep(1.5 + 0 * g) AS slept) s,
           LATERAL (SELECT id, v FROM t WHERE slept IS NOT NULL OFFSET 0) t"""
