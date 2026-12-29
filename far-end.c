@@ -623,9 +623,9 @@ int main(void) {
   calibrate(in, out);
   puts("ready");
   fflush(stdout);
-  // Without a connection for the psql within a minute, none will come.
+  // pgfork gives up connecting after 16 s. Free the port soon after, or the next move is refused.
   struct pollfd on[] = {{door, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}};
-  while (poll(on, 3, on[2].fd < 0 ? 60000 : -1) > 0) {
+  while (poll(on, 3, on[2].fd < 0 ? 20000 : -1) > 0) {
     if (on[1].revents && !piece(out, on[2].fd)) break;
     if (on[2].revents && !piece(on[2].fd, in)) break;
     int host = on[0].revents ? accept4(door, 0, 0, SOCK_CLOEXEC) : -1;
