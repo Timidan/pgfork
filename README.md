@@ -62,10 +62,12 @@ On PostgreSQL 19, [a second proof](proofs/changes.py) tests `DROP COLUMN`, `ADD 
 
 The default export runs for about 10 seconds. `--long-report` spreads the same rows over 30 seconds so there’s time to transfer a snapshot. If the export finishes on the source first, the rename can still commit, but the proof fails because it requires an active copy. Omit `--rename-only` to compare waiting, cancelling and rerunning, moving by hand, and migrating automatically.
 
-On a two-worker cluster, `--worker` places the original and `--target` **checks** the destination pgfork chose. Substitute your worker names below.
+On a two-worker cluster, `--worker` places the original and `--target` checks the destination pgfork chose. Use two distinct names from `vx node list`. The proof checks the active copy on the second worker, then checks the source VM and worker again after the client’s next insert. To repeat the four-way comparison on PostgreSQL 19 and the rename on the other three versions, run the following.
 
 ```bash
-for version in 16 17 18 19; do
+python3 proofs/migrate.py --postgres 19 --long-report \
+  --worker worker-1 --target worker-2 || exit 1
+for version in 16 17 18; do
   python3 proofs/migrate.py --postgres "$version" --rename-only --long-report \
     --worker worker-1 --target worker-2 || exit 1
 done
@@ -103,7 +105,18 @@ The same run repeated `pgfork migrate` on each version. All 20,000 rows matched 
 
 ### Across two workers
 
-The report can also move to another machine. On two Boxd machines with 16 vCPUs and 32 GiB of memory each, a 30-second export ran on worker 1 and finished on worker 2. That export already pauses for 0.9 s between batches when nothing moves. Waiting for it with PostgreSQL 19 instead stopped the writes for 28.426 s.
+On two Boxd machines with 16 vCPUs and 32 GiB of memory each, a 30-second export started on worker 1 and finished on worker 2. The export already pauses for 0.9 s between batches when nothing moves. These timings are from [the December 29 build](https://github.com/Timidan/pgfork/tree/b4789f6) on Virtax 0.1.25, one run per method. They measure the rename’s effect on a writer updating every 10 ms. The separate [saturated write test](proofs/cross_worker.py) measures throughput and p99 under a CPU-intensive report.
+
+On PostgreSQL 19 the client had received 2,669 of 20,000 rows when another connection verified the new column. The original backend was idle. Worker 2 was still streaming the old column.
+
+| Method | Time to rename | Longest write gap | Original export |
+|---|---:|---:|---|
+| Wait | 28.423 s | 28.426 s | Finished on worker 1 |
+| Cancel and rerun | 0.005 s | 0.014 s | Discarded 1,199 rows |
+| Queue the rename, then run `pgfork move` | 3.484 s | 3.520 s | Finished on worker 2 |
+| `pgfork migrate` | 2.957 s | 0.055 s | Finished on worker 2 |
+
+Here’s the `migrate` result on each version. All 20,000 rows matched on each run, and the next insert used the original PostgreSQL backend.
 
 | PostgreSQL | Time to rename | Updates during command | Longest write gap | Longest pause for the export |
 |---|---:|---:|---:|---:|
@@ -111,6 +124,48 @@ The report can also move to another machine. On two Boxd machines with 16 vCPUs 
 | 17.12 | 11.423 s | 948 | 0.102 s | 0.956 s |
 | 18.7 | 5.286 s | 427 | 0.078 s | 0.956 s |
 | 19.0 | 2.957 s | 223 | 0.055 s | 0.940 s |
+
+<details>
+<summary>Two-worker test output for PostgreSQL 19, 16, 17 and 18</summary>
+
+```text
+PostgreSQL 19.0 (Debian 19.0-2.pgdg13+1) on worker-1
+PASS wait 20000 byte-exact rows, next INSERT on original pid 76, DDL 28.423 s, 0 writes during DDL, max write gap 28.426 s, max report gap 0.901 s
+cancel discarded 1199 rows, rerunning on total_cents
+PASS cancel 20000 byte-exact rows, next INSERT on original pid 81, DDL 0.005 s, 1 writes during DDL, max write gap 0.014 s, max report gap 0.902 s
+moved   pid 86       running     2 s  -> worker-2, its client waited 0.1 s
+proof-migrate snapshot pauses were not measured
+worker-1 renamed old_total to total_cents, worker-2 still streaming at row 3181 of 20000
+PASS move 20000 byte-exact rows, next INSERT on original pid 86, DDL 3.484 s, 1 writes during DDL, max write gap 3.520 s, max report gap 0.947 s
+moved   pid 100      running     2 s  -> worker-2, its client waited 0.1 s
+proof-migrate snapshot pauses were not measured
+committed on proof-migrate
+worker-1 renamed old_total to total_cents, worker-2 still streaming at row 2669 of 20000
+PASS migrate 20000 byte-exact rows, next INSERT on original pid 100, DDL 2.957 s, 223 writes during DDL, max write gap 0.055 s, max report gap 0.940 s
+
+PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on worker-1
+moved   pid 67       running     2 s  -> worker-2, its client waited 0.1 s
+proof-migrate snapshot pauses were not measured
+committed on proof-migrate
+worker-1 renamed old_total to total_cents, worker-2 still streaming at row 5229 of 20000
+PASS migrate 20000 byte-exact rows, next INSERT on original pid 67, DDL 7.052 s, 572 writes during DDL, max write gap 0.074 s, max report gap 0.979 s
+
+PostgreSQL 17.12 (Debian 17.12-1.pgdg13+1) on worker-1
+moved   pid 67       running     2 s  -> worker-2, its client waited 0.1 s
+proof-migrate snapshot pauses were not measured
+committed on proof-migrate
+worker-1 renamed old_total to total_cents, worker-2 still streaming at row 8158 of 20000
+PASS migrate 20000 byte-exact rows, next INSERT on original pid 67, DDL 11.423 s, 948 writes during DDL, max write gap 0.102 s, max report gap 0.956 s
+
+PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on worker-1
+moved   pid 78       running     2 s  -> worker-2, its client waited 0.1 s
+proof-migrate snapshot pauses were not measured
+committed on proof-migrate
+worker-1 renamed old_total to total_cents, worker-2 still streaming at row 4205 of 20000
+PASS migrate 20000 byte-exact rows, next INSERT on original pid 78, DDL 5.286 s, 427 writes during DDL, max write gap 0.078 s, max report gap 0.956 s
+```
+
+</details>
 
 ## How a move works
 
@@ -166,7 +221,8 @@ pgfork merge pr-1
 
 - pgfork first tries the recorded statements on a fresh fork of the parent. If one fails there, the parent stays unchanged.
 - It then deletes that fork and runs each statement on the parent through `migrate`, so eligible reports finish on a copy.
-- Use `migrate` for every schema change on a branch. If the schema of its `postgres` database changed any other way, `merge` refuses.
+- On a branch, `migrate` first runs the statement on an isolated copy to predict the resulting schema. Allow room for one extra VM during this check. A statement that leaves the schema unchanged, including a rewrite of row values alone, adds nothing to the merge history. A schema-changing statement replays in full, so run conditional changes separately.
+- Use `migrate` for every schema change on a branch. If the live schema differs from the prediction after commit, the change stays on the branch and pgfork refuses to record or merge it. Inspect the branch before retrying.
 - Each statement commits separately. If one times out, run `merge` again to try and apply the remaining ones. If the outcome of a statement is unknown, for example after a crash, pgfork refuses to run it again.
 - The history is stored in the VM’s labels, up to 14,000 bytes of SQL and metadata. Keep secrets out of the SQL.
 

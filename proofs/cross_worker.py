@@ -71,16 +71,27 @@ def measure(folder, starts):
               f"longest overlapping write {peak / 1000:.3f} ms")
         results.append((tps, p99))
     before, during, after = results
-    if during[0] >= min(before[0], after[0]) or during[1] <= max(before[1], after[1]):
-        raise SystemExit("FAIL did not observe both TPS and p99 recover under load")
+    missed = []
+    for phase, (tps, p99) in (("before", before), ("after", after)):
+        if tps <= during[0]:
+            missed.append(f"{phase} TPS")
+        if p99 >= during[1]:
+            missed.append(f"{phase} p99")
+    if missed:
+        raise SystemExit("FAIL did not beat the on-source COPY window: " + ", ".join(missed))
 
 
-def trial(source, target, benchmark):
-    url = urls(pgfork("create", NAME, "--worker", source, "--cpus", 2, "--memory", "1G", "--idle", 0))[0]
+def trial(source, target, benchmark, postgres):
+    url = urls(pgfork("create", NAME, "--worker", source, "--postgres", postgres,
+                      "--cpus", 2, "--memory", "1G", "--idle", 0))[0]
     machine = placement(source)
     if benchmark:
         fill(url, 1)
     live, session = Pg(url), Pg(url)
+    version = live.value("SHOW server_version")
+    if not version.startswith(f"{postgres}."):
+        raise SystemExit(f"FAIL unexpected PostgreSQL {version}")
+    print(f"PostgreSQL {version}", flush=True)
     live.query("CREATE TABLE logged (pid integer)")
     pid = session.value("SELECT pg_backend_pid()")
     # Allow for COPY startup, then size the report to run for about 50 seconds alone.
@@ -168,12 +179,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=str.strip)
     parser.add_argument("target", type=str.strip)
+    parser.add_argument("--postgres", type=int, choices=range(16, 20), default=19)
     parser.add_argument("--no-benchmark", action="store_true")
     args = parser.parse_args()
     if not args.source or not args.target or args.source == args.target:
         parser.error("supply two distinct worker names")
     begin()
     try:
-        trial(args.source, args.target, not args.no_benchmark)
+        trial(args.source, args.target, not args.no_benchmark, args.postgres)
     finally:
         end()

@@ -101,41 +101,65 @@ pub async fn migrate(
     let Some(record) = record else {
         return guard::migrate(daemon, branch, ddl, lock, limit).await;
     };
-    record.check(branch).await?;
-    // Leave space for the progress counter and UTF-8 boundaries before changing the database.
-    if serde_json::to_vec(record)?.len() + serde_json::to_vec(ddl)?.len() + 1 > 14_000 {
-        bail!("the migration record would exceed 14,000 bytes in Virtax labels");
+    // A failure in the rehearsal VM says nothing about a commit on the
+    // live parent. Only failures after this block can leave a merge pending.
+    let expected = async {
+        record.check(branch).await?;
+        // Leave space for the progress counter and UTF-8 boundaries before changing the database.
+        if serde_json::to_vec(record)?.len() + serde_json::to_vec(ddl)?.len() + 1 > 14_000 {
+            bail!("the migration record would exceed 14,000 bytes in Virtax labels");
+        }
+        // SQL clients don't take the daemon's schema lock. Derive the expected schema
+        // independently, so a concurrent ALTER cannot become part of our history.
+        let expected = rehearse(daemon, branch, async |trial| {
+            record.check(&trial).await?;
+            guard::migrate(daemon, &trial, ddl, lock, limit).await?;
+            fingerprint(&trial).await
+        })
+        .await?;
+        record.check(branch).await?;
+        anyhow::Ok(expected)
     }
+    .await
+    .map_err(|error| anyhow::anyhow!("before applying the migration: {error:#}"))?;
     let answer = guard::migrate(daemon, branch, ddl, lock, limit).await?;
-    record.schema =
+    let actual =
         fingerprint(branch).await.context(vm::Unconfirmed("committed but could not fingerprint the schema"))?;
+    if actual != expected {
+        bail!(vm::Unconfirmed("committed but the schema changed outside pgfork, migration not recorded"));
+    }
+    if expected == record.schema {
+        return Ok(format!("{answer}, no schema change to merge"));
+    }
+    record.schema = expected;
     record.ddl.push(ddl.into());
     record.save(branch).await.context(vm::Unconfirmed("committed but could not save the migration record"))?;
     Ok(answer)
 }
 
-async fn rehearse(daemon: &Arc<Daemon>, parent: &Arc<Branch>, record: &Record) -> Result<()> {
+async fn rehearse<T>(
+    daemon: &Arc<Daemon>,
+    parent: &Arc<Branch>,
+    run: impl AsyncFnOnce(Arc<Branch>) -> Result<T>,
+) -> Result<T> {
     let name = format!("{}.merge", parent.name());
-    let (point, _) = parent.snapshot(true).await?;
+    // No pause measurement is reported for rehearsals. Virtax can capture
+    // the running VM without a separate pause and resume on the parent.
+    let (point, _) = parent.snapshot(false).await?;
     let id = point.id.clone();
     let fork = daemon.clean_fork(parent, &Source::Snapshot(point), &name, 0, None).await;
     let removed = vm::remove_point(&daemon.client, &id).await;
     let (machine, trial, _) = fork?;
     let result = async {
         removed?;
-        for (i, ddl) in record.ddl.iter().enumerate().skip(record.applied) {
-            guard::migrate(daemon, &trial, ddl, LOCK, LIMIT)
-                .await
-                .with_context(|| format!("rehearsal failed on statement {}: {ddl}", i + 1))?;
-        }
-        anyhow::Ok(())
+        run(trial).await
     }
     .await;
     let deleted = vm::destroy(&daemon.client, &machine).await.context("deleting the rehearsal fork");
     if let (Err(failure), Err(cleanup)) = (&result, &deleted) {
         bail!("{failure:#}. {cleanup:#}");
     }
-    result.and(deleted)
+    deleted.and(result)
 }
 
 pub async fn run(daemon: &Arc<Daemon>, branch: &Arc<Branch>) -> Result<String> {
@@ -161,7 +185,15 @@ pub async fn run(daemon: &Arc<Daemon>, branch: &Arc<Branch>) -> Result<String> {
     if record.applied == total {
         bail!("{name} is already merged into {parent_name}");
     }
-    rehearse(daemon, &parent, record).await?;
+    rehearse(daemon, &parent, async |trial| {
+        for (i, ddl) in record.ddl.iter().enumerate().skip(record.applied) {
+            guard::migrate(daemon, &trial, ddl, LOCK, LIMIT)
+                .await
+                .with_context(|| format!("rehearsal failed on statement {}: {ddl}", i + 1))?;
+        }
+        Ok(())
+    })
+    .await?;
     record.check(branch).await?;
     let mut report = String::new();
     while record.applied < total {

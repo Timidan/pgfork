@@ -92,7 +92,8 @@ def trial(url, way, source, target):
                 rows = branches()
                 copies = [b for b in rows.values() if b.get("parent") == NAME and b["state"] == "copy" and b["sessions"]]
                 if (len(copies) != 1 or copies[0]["sessions"] != 1 or not copies[0]["worker"]
-                        or (target and copies[0]["worker"] != target) or copies[0]["machine"] == source["machine"]
+                        or (target and (copies[0]["worker"] != target or copies[0]["worker"] == source["worker"]))
+                        or copies[0]["machine"] == source["machine"]
                         or rows[NAME]["machine"] != source["machine"] or rows[NAME]["worker"] != source["worker"]
                         or live.query(f"SELECT state FROM pg_stat_activity WHERE pid = {pid}") != [["idle"]]
                         or len(times) == ROWS):
@@ -110,6 +111,10 @@ def trial(url, way, source, target):
             inserted = client.query("INSERT INTO orders(id, total_cents) VALUES (-1, 42) RETURNING pg_backend_pid()")
             if inserted != [[pid]] or live.query("SELECT total_cents FROM orders WHERE id = -1") != [["42"]]:
                 raise SystemExit("FAIL next INSERT did not reach the original backend and database")
+            if way in ("move", "migrate"):
+                after = branches()
+                if after[NAME]["machine"] != source["machine"] or after[NAME]["worker"] != source["worker"]:
+                    raise SystemExit(f"FAIL source branch moved from {source['worker']} ({source['machine']})")
         finally:
             stop.set()
         acks = writes.result()
@@ -125,12 +130,16 @@ def trial(url, way, source, target):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres", type=int, choices=range(16, 20), default=19)
-    parser.add_argument("--worker")
-    parser.add_argument("--target")
+    parser.add_argument("--worker", type=str.strip)
+    parser.add_argument("--target", type=str.strip)
     parser.add_argument("--rename-only", action="store_true")
     parser.add_argument("--long-report", action="store_true",
                         help="pace the same 20,000 rows over 30 seconds instead of 10 for slow snapshot transfers")
     args = parser.parse_args()
+    if args.worker == "" or args.target == "":
+        parser.error("--worker and --target must not be empty")
+    if args.worker and args.target and args.worker == args.target:
+        parser.error("--worker and --target must be distinct")
     if args.long_report:
         PAUSE = 0.15
     begin()
@@ -139,8 +148,10 @@ if __name__ == "__main__":
         url = urls(pgfork("create", NAME, "--postgres", args.postgres, "--idle", 0, *place))[0]
         source = branches()[NAME]
         version = Pg(url).value("SHOW server_version")
-        if not version.startswith(f"{args.postgres}.") or (args.worker and args.worker != source["worker"]):
-            raise SystemExit(f"FAIL unexpected PostgreSQL {version} on {source['worker']}")
+        if (not version.startswith(f"{args.postgres}.") or not source.get("worker")
+                or (args.worker and args.worker != source["worker"])
+                or (args.target and args.target == source["worker"])):
+            raise SystemExit(f"FAIL unexpected PostgreSQL {version} on {source.get('worker')}")
         print(f"PostgreSQL {version} on {source['worker']}", flush=True)
         for way in (["migrate"] if args.rename_only else ["wait", "cancel", "move", "migrate"]):
             trial(url, way, source, args.target)

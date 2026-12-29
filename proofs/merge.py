@@ -112,6 +112,9 @@ def export(url):
 
 def refusals(url):
     live = Pg(url)
+    check(live.value("SELECT count(*) FROM pg_attribute WHERE attrelid='shipments'::regclass AND attname='zone'") == "0",
+          "a no-op on the branch changed a table created only on main")
+    print("PASS conditional no-op skipped across restart and merge")
     live.query("CREATE TABLE items (n int); INSERT INTO items VALUES (7), (11)")
     rename = "ALTER TABLE items RENAME COLUMN n TO price"
     pgfork("delete", PR)
@@ -128,7 +131,20 @@ def refusals(url):
     pgfork("delete", PR)
     branch = fork(url)
     change("ALTER TABLE items ADD COLUMN note text")
-    branch.query("ALTER TABLE items DROP COLUMN amount")
+    # Hold up the real ALTER after its schema check. Commit unrelated DDL
+    # just as we release it. The isolated rehearsal can't see that change.
+    branch.query("BEGIN; LOCK TABLE items IN ROW EXCLUSIVE MODE")
+    with ThreadPoolExecutor(1) as pool:
+        changing = pool.submit(refuse, "migrate", PR, "ALTER TABLE items ADD COLUMN tax int", "--lock-timeout", "10s")
+        deadline = time.monotonic() + 90
+        while branch.value("SELECT count(*) FROM pg_locks WHERE relation='items'::regclass AND NOT granted") == "0":
+            if changing.done():
+                raise SystemExit(f"FAIL migration ended before the branch lock: {changing.result()}")
+            check(time.monotonic() < deadline, "migration did not wait for the branch lock")
+            time.sleep(0.05)
+        branch.query("ALTER TABLE orders ADD COLUMN external_change int; COMMIT")
+        check("committed but the schema changed outside pgfork" in changing.result(), "concurrent DDL absorbed")
+    check(branch.query("SELECT tax FROM items") == [[None], [None]], "tracked ALTER did not commit")
     for words in [("migrate", PR, "ALTER TABLE items ADD COLUMN fee int"), ("merge", PR)]:
         check("changed outside pgfork" in refuse(*words), "untracked change not detected")
     check(live.query(contents) == before, "untracked change reached main")
@@ -184,6 +200,8 @@ if __name__ == "__main__":
             branch = fork(url)
             change(DDL)
             change(ADD)
+            change("ALTER TABLE IF EXISTS shipments ADD COLUMN zone text")
+            main.query("CREATE TABLE shipments (id int)")
             check(branch.value("INSERT INTO orders(id, total_cents) VALUES(-1,42) RETURNING currency") == "USD",
                   "branch did not receive both changes")
             print("Inserted order -1 on the branch only. Restarting the daemon.")
