@@ -6,7 +6,7 @@ usage: stay.py [SESSIONS] [--long-report]      (200 unless given)
 Real clients run every kind of thing that must stay, all at the same time and next to three reports that do move.
 """
 
-import argparse, re, struct, subprocess, sys, threading, time
+import argparse, os, re, signal, struct, subprocess, sys, threading, time
 from urllib.parse import quote, urlparse
 
 from pg import Pg, begin, branches, end, hardware, libpq, run
@@ -96,17 +96,17 @@ class Client(threading.Thread):
         target, env = libpq(url, **(PLAIN | settings))
         self.process = subprocess.Popen(["psql", "-XAtq", target], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, env=env)
-        self.process.stdin.write(f"SELECT pg_backend_pid();\n{KINDS[kind][0]}\nSELECT 'done';\n")
-        self.process.stdin.close()
-        self.start()
+        self.process.stdin.write("SELECT pg_backend_pid();\n")
+        self.process.stdin.flush()
 
     def run(self):
-        self.pid, began = self.process.stdout.readline().strip(), time.monotonic()
-        self.said = self.process.stdout.read()
+        began = time.monotonic()
+        self.said, _ = self.process.communicate(f"{KINDS[self.kind][0]}\nSELECT 'done';\n")
         self.took = time.monotonic() - began
 
     def fine(self):
-        return self.said and self.said.endswith("done\n") and not re.search("ERROR|FATAL|error:", self.said)
+        return (self.process.returncode == 0 and self.said and self.said.endswith("done\n")
+                and not re.search("ERROR|FATAL|error:", self.said))
 
 
 def fates(*words):
@@ -171,13 +171,20 @@ try:
 
     right, moved, wrong, longest = 0, 0, [], (0, "")
     for _ in range(ROUNDS):
-        for mover in movers:
-            mover.begin(f"SELECT g, pg_sleep(1) /* é? */ FROM generate_series(1, {REPORT}) g;")
         clients = [Client(kind, where.get(kind, url), **({"PGSSLMODE": "require"} if kind == "encrypted" else {}))
                    for kind in KINDS]
+        # Wait for every login before starting any timed work, including the slot creation.
+        for client in clients:
+            client.pid = client.process.stdout.readline().strip()
+            if not client.pid.isdigit():
+                raise SystemExit(f"FAIL {client.kind} did not connect")
         # One that has sent half of its request is not running anything yet.
         half = Pg(url)
         half.sock.sendall(b"Q" + struct.pack("!I", 14) + b"SELECT")
+        for client in clients:
+            client.start()
+        for mover in movers:
+            mover.begin(f"SELECT g, pg_sleep(1) /* é? */ FROM generate_series(1, {REPORT}) g;")
         time.sleep(2.5)
         said, text = fates("--older-than", 0)
         half.sock.sendall(b" 42\0")
@@ -208,24 +215,34 @@ try:
     # Give both parallel workers a long COPY. With just one big table, the
     # other worker can finish its transaction while we are sampling the PIDs.
     session.query("CREATE TABLE big_second AS TABLE big")
+    # The parallel dump has its own process group. Unwind it even on a CI timeout.
+    signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
     plain = subprocess.Popen([f"{home}/pg_dump", target], stdout=subprocess.PIPE, env=settings)
-    parallel = subprocess.Popen([f"{home}/pg_dump", "-j", "2", "-Fd", "-f", f"{home}/dump", target], env=settings)
+    parallel = subprocess.Popen([f"{home}/pg_dump", "-j", "2", "-Fd", "-f", f"{home}/dump", target],
+                                env=settings, start_new_session=True)
     # The plain dump is blocked on its unread pipe. Stop both other clients mid-COPY.
     dumps = "SELECT pid FROM pg_stat_activity WHERE application_name = 'pg_dump' AND backend_xmin IS NOT NULL"
     until = time.monotonic() + 30
-    while len(session.query(dumps)) < 4 or len(session.query("TABLE pg_stat_progress_copy")) < 3:
-        if time.monotonic() > until:
-            sys.exit("FAIL did not observe the plain dump and both parallel workers copying together")
-        time.sleep(0.01)
-    run("pkill", "-STOP", "-f", f"{home}/pg_dump -j")
     try:
+        while len(session.query(f"SELECT pid FROM pg_stat_progress_copy WHERE pid IN ({dumps})")) < 3:
+            if time.monotonic() > until:
+                sys.exit("FAIL did not observe the plain dump and both parallel workers copying together")
+            time.sleep(0.01)
+        os.killpg(parallel.pid, signal.SIGSTOP)
         pids = [pid for pid, in session.query(dumps)]
         said, text = fates(*pids)
+        os.killpg(parallel.pid, signal.SIGCONT)
+        size = len(plain.stdout.read())
+        exits = plain.wait(), parallel.wait()
     finally:
-        run("pkill", "-CONT", "-f", f"{home}/pg_dump -j")
-    size = len(plain.stdout.read())
+        if parallel.poll() is None:
+            # Only on failure. These disposable readers can still be stopped.
+            os.killpg(parallel.pid, signal.SIGKILL)
+            parallel.wait()
+        if plain.poll() is None:
+            plain.kill()
+            plain.wait()
     shared = [pid for pid in pids if "shares its view of the data" in said.get(pid, ("", ""))[1]]
-    exits = plain.wait(), parallel.wait()
     check(len(pids) == 4 and shared == pids and size > 20_000_000 and exits == (0, 0),
           "a pg_dump and the helpers of a pg_dump -j stayed, and ended normally", *([] if shared == pids else [text]))
 finally:

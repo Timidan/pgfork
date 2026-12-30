@@ -695,14 +695,16 @@ async fn prepare(
 }
 
 /// Fetch the base before the hold so only the dirty delta needs the pool during startup.
-async fn stage(branch: &Branch, ahead: &Point, target: &NodeName, until: Option<Instant>) -> Result<()> {
+async fn stage(branch: &Branch, ahead: &Point, target: &NodeName, until: Option<Instant>, stream: bool) -> Result<()> {
     let point = branch.client.point(ahead);
+    let mut accepted = false;
     let fetch = async {
         let mut state = match point.pin().on(target).await {
             // A pin needs space for the whole disk. A regular start can still work.
             Err(virtax::Error::Exhausted(virtax::Exhausted::NoRoomToPin { .. })) => return Ok(()),
             result => result?,
         };
+        accepted = true;
         loop {
             let pinned = state.pinned.context("the snapshot lost its pin")?;
             if pinned.on.contains(target) {
@@ -714,7 +716,13 @@ async fn stage(branch: &Branch, ahead: &Point, target: &NodeName, until: Option<
     };
     let limit = Instant::now() + Duration::from_secs(15);
     let deadline = until.map_or(limit, |end| end.min(limit));
-    timeout_at(deadline.into(), fetch).await.context("the destination did not finish fetching the snapshot")?
+    match timeout_at(deadline.into(), fetch).await {
+        // A pin is an optimization. If Virtax accepted it but the progress reply
+        // stalled, a streaming move can still try ordinary startup. The caller
+        // checks the migration deadline before holding any report.
+        Err(_) if stream && accepted => Ok(()),
+        result => result.context("the destination did not finish fetching the snapshot")?,
+    }
 }
 
 pub async fn run(
@@ -776,7 +784,7 @@ pub async fn run(
         // Keep the original report running while the destination fetches the base.
         // Waiting until copy startup to fetch it can consume the entire readiness budget.
         let stream = source != target && !reports.iter().any(Report::dump);
-        let staged = if source == target { Ok(()) } else { stage(branch, &ahead, target, until).await };
+        let staged = if source == target { Ok(()) } else { stage(branch, &ahead, target, until, stream).await };
         let held = Instant::now();
         let expired = until.is_some_and(|deadline| held >= deadline);
         let still = if staged.is_ok() && !expired { hold(reports, stream, &mut fates).await } else { Vec::new() };
