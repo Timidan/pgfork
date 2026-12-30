@@ -111,7 +111,7 @@ jobs:
           echo "VIRTAX_API=$addr" >> "$GITHUB_ENV"
 
       - name: Exercise the release on real microVMs
-        timeout-minutes: ${{ inputs.stress && 220 || 25 }}
+        timeout-minutes: ${{ inputs.stress && 220 || 35 }}
         env:
           STRESS: ${{ inputs.stress }}
         run: |

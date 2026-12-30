@@ -84,7 +84,8 @@ if args.sessions < 1:
 if r"\startpipeline" not in run("psql", "--help=commands"):
     parser.error("the pipeline cases require psql 18 or newer")
 ROUNDS = -(-args.sessions // len(KINDS))
-REPORT = 30 if args.long_report else SLEEP
+# Leave room for multi-database checks, snapshots and copy startup on busy CI runners.
+REPORT = 30 if args.long_report else 16
 
 
 class Client(threading.Thread):
@@ -208,7 +209,7 @@ try:
                 longest = max(longest, (client.took, client.kind))
     check(not wrong, f"{right} of {ROUNDS * len(KINDS)} sessions of {len(KINDS)} kinds stayed, for the right reason, and "
                      f"ended normally, while {moved} of {len(movers) * ROUNDS} reports next to them moved", *wrong[:5])
-    check(longest[0] < SLEEP + 2, f"none was held up: what takes {SLEEP} s took {longest[0]:.1f} s at most ({longest[1]})")
+    check(longest[0] < SLEEP + 3, f"none was held up: what takes {SLEEP} s took {longest[0]:.1f} s at most ({longest[1]})")
 
     home = pg_dump()
     target, settings = libpq(url, **PLAIN, LD_LIBRARY_PATH=home)

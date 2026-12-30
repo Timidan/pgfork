@@ -478,7 +478,7 @@ async fn look(
         return Ok(Vec::new());
     }
     let memories = memories(helper, server, &pids).await?;
-    let mut may = Vec::new();
+    let mut pending = Vec::new();
     for (database, open) in databases {
         let mut read = Vec::new();
         for one in &open {
@@ -488,14 +488,41 @@ async fn look(
                 None => stays(fates, one.pid, "its memory could not be read"),
             }
         }
-        if read.is_empty() {
-            continue;
+        if !read.is_empty() {
+            let sql = facts_sql(&read);
+            pending.push((database, open, read, sql));
         }
-        let facts = async {
-            let answer = vm::psql_in(client, id, database, &facts_sql(&read), 15).await?;
-            serde_json::from_str::<Vec<Facts>>(&answer).context("reading what Postgres says")
-        };
-        let facts: HashMap<i32, Facts> = match facts.await {
+    }
+    // Check databases concurrently with a small cap so multi-database clusters do
+    // not serialize one VM exec per database or spike Postgres connections.
+    const FACT_CONCURRENCY: usize = 4;
+    let mut checked: Vec<Option<Result<Vec<Facts>>>> = (0..pending.len()).map(|_| None).collect();
+    let mut running = tokio::task::JoinSet::new();
+    let mut next = 0;
+    while next < pending.len() || !running.is_empty() {
+        while next < pending.len() && running.len() < FACT_CONCURRENCY {
+            let index = next;
+            next += 1;
+            let (client, id) = (client.clone(), id.clone());
+            let database = pending[index].0.to_owned();
+            let sql = std::mem::take(&mut pending[index].3);
+            running.spawn(async move {
+                let result = async {
+                    let answer = vm::psql_in(&client, &id, &database, &sql, 15).await?;
+                    serde_json::from_str::<Vec<Facts>>(&answer).context("reading what Postgres says")
+                }
+                .await;
+                (index, result)
+            });
+        }
+        if let Some(done) = running.join_next().await {
+            let (index, result) = done.context("checking database facts")?;
+            checked[index] = Some(result);
+        }
+    }
+    let mut may = Vec::new();
+    for ((_, open, read, _), result) in pending.into_iter().zip(checked) {
+        let facts: HashMap<i32, Facts> = match result.expect("every database query finished") {
             Ok(facts) => facts.into_iter().map(|facts| (facts.pid, facts)).collect(),
             Err(error) => {
                 read.iter().for_each(|(pid, _)| stays(fates, *pid, format!("it could not be checked: {error:#}")));
