@@ -22,7 +22,7 @@ PASS migrate 20000 byte-exact rows, next INSERT on original pid 99, DDL 1.492 s,
 
 ## What’s new
 
-All the pgfork code in this repository was written during the Virtax Holiday Hackathon, starting on 22 December 2026. It runs the official PostgreSQL 16–19 images on stock Virtax 0.1.25.
+All the pgfork code in this repository was written during the Virtax Holiday Hackathon, starting on 22 December 2026. It runs the official PostgreSQL 16–19 images on stock Virtax 0.1.26.
 
 pgfork moves **one statement in the middle of execution**. A Virtax snapshot includes the executor, its temporary files, the database snapshot it’s reading and even the bytes queued in its socket. pgfork uses that state to continue the report without rerunning the SQL. The client and its driver stay as they are.
 
@@ -32,7 +32,7 @@ The same binary makes warm database branches, hibernates them with open connecti
 
 Use an x86-64 Linux server with KVM, kernel 6.17 or newer, Rust 1.100, a C compiler with static linking support (`build-essential` on Ubuntu) and Python 3. One worker is enough. Leave room for both a database VM and a temporary copy, 1 GiB each by default, in addition to Virtax and the host.
 
-1. Follow the [one-server Virtax setup](https://docs.virtax.dev/setup/install/one-server). Set `version = "0.1.25"` under `[release]` in `cluster.toml` before installation.
+1. Follow the [one-server Virtax setup](https://docs.virtax.dev/setup/install/one-server). Set `version = "0.1.26"` under `[release]` in `cluster.toml` before installation.
 2. On the worker, set `VIRTAX_API` and `VIRTAX_API_KEY` as in the setup guide. The installer writes the key to `.virtax-state/api-key` next to `cluster.toml`. Keep it private. Run one pgfork daemon per cluster where it can reach the VMs’ private PostgreSQL ports.
 3. Build and start the daemon.
 
